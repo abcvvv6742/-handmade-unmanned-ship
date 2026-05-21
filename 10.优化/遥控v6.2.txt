@@ -1,0 +1,708 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h> 
+
+static const int PIN_BTN_LED = 23;
+static const int PIN_JOY_X   = 32;
+static const int PIN_JOY_Y   = 34;
+static const int PIN_JOY_SW  = 25;
+
+static const bool INVERT_X = false; 
+static const bool INVERT_Y = true;  
+static const uint16_t CENTER_X = 2048; 
+static const uint16_t CENTER_Y = 2048; 
+
+static const uint8_t ESPNOW_CHANNEL = 1;
+static uint8_t BOAT_MAC[6] = {0x44, 0x1D, 0x64, 0xD3, 0xF2, 0x58}; 
+
+WebServer server(80);
+WebSocketsServer webSocket = WebSocketsServer(81); 
+
+#pragma pack(push, 1)
+struct ControlPacket {
+  uint32_t seq; uint8_t en; uint8_t led;
+  int16_t thr; int16_t st; uint16_t rawX; uint16_t rawY;
+  uint8_t nav_mode; 
+  uint8_t cmd;      
+  uint8_t wp_count; 
+  float wps_lat[5]; 
+  float wps_lon[5]; 
+};
+
+struct TelemetryPacket {
+  float lat; float lon; float heading;
+  int sats; float speed;
+  float battery_v;  
+  uint32_t gps_chars; 
+  char raw_nmea[82];  
+};
+#pragma pack(pop)
+
+ControlPacket pkt;
+TelemetryPacket latestTele = {0.0, 0.0, 0.0, 0, 0.0, 0.0, 0, ""};
+bool motorEnabled = false;
+bool ledOn = false;
+int lastRssi = -100; 
+
+bool useVirtualJoy = false;
+uint16_t virtualX = CENTER_X;
+uint16_t virtualY = CENTER_Y;
+uint32_t lastVirtualJoyMs = 0;
+
+void sendPacket(uint16_t rx, uint16_t ry); 
+
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+  if (type == WStype_TEXT) {
+    String msg = (char*)payload;
+    if (msg.startsWith("J,")) {
+      int comma1 = msg.indexOf(',');
+      int comma2 = msg.indexOf(',', comma1 + 1);
+      virtualX = msg.substring(comma1 + 1, comma2).toInt();
+      virtualY = msg.substring(comma2 + 1).toInt();
+      lastVirtualJoyMs = millis();
+      useVirtualJoy = true;
+    } 
+    else if (msg.startsWith("M,")) {
+      motorEnabled = (msg.substring(2).toInt() == 1);
+      sendPacket(CENTER_X, CENTER_Y); 
+    } 
+    else if (msg.startsWith("C,")) {
+      pkt.cmd = msg.substring(2).toInt();
+    } 
+  }
+}
+
+// ===================== Web 前端 (v6.8 船头箭头 + 统一巡航 + 状态显示) =====================
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>无人船 GCS 专业版 v6.8</title>
+  <style>
+    body { font-family: 'Segoe UI', sans-serif; background-color: #121212; color: #fff; margin: 0; display: flex; height: 100vh; overflow: hidden; }
+    .map-panel { flex: 1; padding: 15px; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #1a1a1a; position: relative; }
+    canvas { background-color: #050505; border: 2px solid #333; border-radius: 10px; width: 100%; height: 80vh; max-width: 600px; touch-action: none; box-shadow: 0 4px 15px rgba(0,0,0,0.5); }
+    .control-panel { width: 340px; padding: 15px; overflow-y: auto; background: #222; border-left: 1px solid #333; display: flex; flex-direction: column; gap: 12px; }
+    .card { background: #2a2a2a; padding: 12px; border-radius: 8px; border: 1px solid #333; }
+    h4 { margin: 0 0 10px 0; color: #00bcd4; font-size: 1.05em; border-bottom: 1px solid #444; padding-bottom: 5px; }
+    .data-row { display: flex; justify-content: space-between; font-size: 0.9em; margin-bottom: 6px; color: #bbb; align-items: center;}
+    .val { color: #ffeb3b; font-weight: bold; }
+    .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    button { padding: 10px; border: none; border-radius: 6px; font-weight: bold; color: white; cursor: pointer; font-size: 0.9em; transition: 0.2s; }
+    button:active { transform: scale(0.96); }
+    .btn-blue { background-color: #2196F3; } .btn-green { background-color: #4CAF50; } 
+    .btn-red { background-color: #f44336; } .btn-gray { background-color: #607d8b; } .btn-orange { background-color: #ff9800; }
+    .btn-purple { background-color: #9c27b0; }
+    .full-width { grid-column: span 2; }
+    
+    #wpPopup { display: none; position: absolute; background: rgba(0,0,0,0.9); border: 1px solid #00bcd4; padding: 12px; border-radius: 8px; z-index: 100; transform: translate(-50%, -100%); margin-top: -15px; box-shadow: 0 0 15px rgba(0,188,212,0.5); }
+    #wpPopup::after { content: ''; position: absolute; top: 100%; left: 50%; margin-left: -6px; border-width: 6px; border-style: solid; border-color: #00bcd4 transparent transparent transparent; }
+    .modal { display: none; position: fixed; z-index: 1000; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(0,0,0,0.7); justify-content: center; align-items: center; }
+    .modal-content { background-color: #2a2a2a; padding: 20px; border-radius: 10px; width: 80%; max-width: 350px; border: 1px solid #444; }
+    .close-btn { color: #aaa; float: right; font-size: 28px; font-weight: bold; cursor: pointer; }
+    .close-btn:hover { color: #fff; }
+    .rssi-info p { margin: 5px 0; font-size: 0.9em; }
+    
+    #joyContainer { width: 160px; height: 160px; background: rgba(255,255,255,0.1); border-radius: 50%; position: relative; margin: 10px auto; touch-action: none; border: 2px solid #555;}
+    #joyStick { width: 50px; height: 50px; background: rgba(0, 188, 212, 0.8); border-radius: 50%; position: absolute; top: 55px; left: 55px; pointer-events: none;}
+    .range-slider { width: 100%; margin-top: 10px; }
+  </style>
+</head>
+<body>
+
+  <div id="rssiModal" class="modal">
+    <div class="modal-content">
+      <span class="close-btn" onclick="document.getElementById('rssiModal').style.display='none'">&times;</span>
+      <h3 style="margin-top:0; color:#00bcd4;">📶 信号强度 (RSSI)</h3>
+      <div class="rssi-info">
+        <p><span style="color:#4CAF50;">🟢 -30 到 -60 dB</span> : 极好</p>
+        <p><span style="color:#ffeb3b;">🟡 -60 到 -75 dB</span> : 良好</p>
+        <p><span style="color:#ff9800;">🟠 -75 到 -85 dB</span> : 偏弱</p>
+        <p><span style="color:#f44336;">🔴 -85 以下</span> : 断连临界</p>
+      </div>
+    </div>
+  </div>
+
+  <div id="navSetupModal" class="modal">
+    <div class="modal-content">
+      <span class="close-btn" onclick="document.getElementById('navSetupModal').style.display='none'">&times;</span>
+      <h3 style="margin-top:0; color:#00bcd4;">🗺️ 航线任务设定</h3>
+      <p style="font-size:0.9em; color:#bbb;">即将前往 <span id="wpCountDisplay" style="color:#ffeb3b; font-weight:bold;">0</span> 个航点。</p>
+      <div class="data-row" style="margin-top:15px; background: #1a1a1a; padding: 10px; border-radius: 6px;">
+        <span style="color:#fff;">循环执行圈数:</span>
+        <input type="number" id="patrolLoops" value="1" min="1" max="99" style="width: 60px; background:#333; color:#ffeb3b; border:1px solid #555; text-align:center; border-radius:4px; font-weight:bold; font-size: 1.1em;">
+      </div>
+      <button class="btn-green full-width" style="width:100%; margin-top:15px; padding:12px;" onclick="executePatrol()">🚀 开始执行</button>
+    </div>
+  </div>
+
+  <div class="map-panel">
+    <div id="wpPopup">
+      <div style="font-size:1em; color:#fff; font-weight:bold; margin-bottom:10px; text-align:center;" id="wpPopupText">航点 X</div>
+      <div style="display: flex; gap: 8px;">
+        <button class="btn-red" style="padding:8px 20px; width:100%;" onclick="deleteSelectedWp()">🗑️ 删除该航点</button>
+      </div>
+      <button class="btn-gray full-width" style="margin-top:8px; width: 100%;" onclick="closePopup()">✖ 取消</button>
+    </div>
+    
+    <canvas id="mapCanvas" width="800" height="1000"></canvas>
+    <div style="margin-top: 10px; color: #aaa; font-size: 0.85em; display:flex; gap: 15px; justify-content: center; width:100%;">
+      <span>📡 链路: <span id="wsStatus" style="color: #f44336;">连接中</span></span>
+      <span>📌 原点: <span id="originStatus">未设置</span></span>
+      <span>🔍 缩放: <span id="zoomLvl">1.0x</span></span>
+    </div>
+  </div>
+
+  <div class="control-panel">
+    
+    <div class="card" style="border-color: #00bcd4; box-shadow: 0 0 10px rgba(0,188,212,0.2);">
+      <div style="display:flex; justify-content: space-between; align-items: center;">
+        <span style="font-weight:bold; font-size:1.1em;">当前状态:</span>
+        <span id="boatState" style="font-weight:bold; font-size:1.2em; color:#f44336; text-shadow: 0 0 5px rgba(0,0,0,0.5);">🔒 电机锁定</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h4>⚡ 核心遥测数据</h4>
+      <div class="data-row">
+        <span>通讯信号: <span id="rssiIcon">❔</span></span> 
+        <span><span id="rssiVal" class="val">- dB</span><span style="cursor:pointer; background:#444; padding:2px 6px; border-radius:50%; margin-left:5px; font-size:0.8em;" onclick="document.getElementById('rssiModal').style.display='flex'">?</span></span>
+      </div>
+      <div class="data-row"><span>GPS 搜星:</span> <span id="sats" class="val">0 颗</span></div>
+      <div class="data-row"><span>当前坐标:</span> <span id="coords" class="val">0.000, 0.000</span></div>
+      <div class="data-row"><span>罗盘航向:</span> <span id="heading" class="val">0.0°</span></div>
+      <div class="data-row"><span>当前航速:</span> <span id="speed" class="val">0.0 km/h</span></div>
+    </div>
+
+    <div class="card">
+      <h4>📍 航线编排系统</h4>
+      <div class="btn-grid">
+        <button class="btn-green full-width" style="padding:12px;" onclick="openNavSetup()">🚀 执 行 巡 航</button>
+        <button class="btn-gray" onclick="undoLastWp()">↩️ 撤销上一点</button>
+        <button class="btn-gray" onclick="clearWaypoints()">🧽 清空地图点</button>
+        <button class="btn-purple" onclick="saveRoute()">💾 保存航线</button>
+        <button class="btn-purple" onclick="loadRoute()">📂 读取航线</button>
+      </div>
+      <button class="btn-blue full-width" style="margin-top:8px; width:100%;" onclick="setOrigin()">🏠 设当前为起航原点</button>
+    </div>
+
+    <div class="card">
+      <h4>🤖 动力与紧急接管</h4>
+      <div class="data-row" style="flex-direction: column; align-items: flex-start; margin-bottom: 12px;">
+        <label style="font-size: 0.9em; color:#fff;">自动巡航基础油门: <span id="throttleVal" style="color:#ffeb3b;">40%</span></label>
+        <input type="range" id="autoThrottle" min="20" max="80" value="40" class="range-slider" oninput="document.getElementById('throttleVal').innerText = this.value + '%'">
+      </div>
+      
+      <button id="btnNavToggle" class="btn-red full-width" style="padding: 12px; margin-bottom:8px; display:none;" onclick="toggleAutoNav()">⏹️ 终止当前自动航线</button>
+      <button class="btn-orange full-width" style="padding: 12px; margin-bottom:8px;" onclick="triggerSmartRTH()">🚨 沿安全轨迹原路返航</button>
+      <button id="btnMotor" class="btn-red full-width" onclick="toggleMotor()">🔒 解锁电机以允许操作</button>
+    </div>
+
+    <div class="card">
+      <h4>🕹️ 手动操纵杆</h4>
+      <div id="joyContainer"><div id="joyStick"></div></div>
+    </div>
+  </div>
+
+  <script>
+    const cvs = document.getElementById('mapCanvas'); const ctx = cvs.getContext('2d');
+    let originLat = 0, originLon = 0; let currentLat = 0, currentLon = 0; let currentHeading = 0;
+    
+    let wps = [];          
+    let wpCounter = 1;     
+    let selectedWp = null; 
+    
+    let trail = [];        
+    let safePolygon = [];  
+    let isDrawing = false;
+    
+    // 状态管理
+    let isNavigating = false;
+    let isRTH = false;
+    let webMotorState = false; 
+    let autoRoute = [];    
+    
+    let scale = 1.0; 
+    let offsetX = cvs.width/2; 
+    let offsetY = cvs.height/2;
+    let isDraggingMap = false;
+    let lastDragX, lastDragY;
+    let initialPinchDist = 0;
+    const DEG_TO_M = 111320; 
+
+    // --- 状态栏 UI 更新 ---
+    function updateStatusUI() {
+      let el = document.getElementById('boatState');
+      if (!webMotorState) {
+        el.innerText = "🔒 电机锁定"; el.style.color = "#f44336";
+      } else if (isRTH) {
+        el.innerText = "🚨 循迹返航中"; el.style.color = "#ff9800";
+      } else if (isNavigating) {
+        el.innerText = autoRoute.length > 0 ? "🚀 自动巡航中" : "✅ 巡航完成待命";
+        el.style.color = "#00bcd4";
+      } else {
+        el.innerText = "🎮 手动待命"; el.style.color = "#4CAF50";
+      }
+    }
+
+    function getCanvasPos(e) {
+      let rect = cvs.getBoundingClientRect();
+      let scaleX = cvs.width / rect.width;   
+      let scaleY = cvs.height / rect.height;
+      let clientX = e.touches ? e.touches[0].clientX : e.clientX;
+      let clientY = e.touches ? e.touches[0].clientY : e.clientY;
+      return { x: (clientX - rect.left) * scaleX, y: (clientY - rect.top) * scaleY };
+    }
+
+    cvs.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const zoomFactor = 1.1;
+      let newScale = e.deltaY < 0 ? scale * zoomFactor : scale / zoomFactor;
+      if(newScale < 0.2) newScale = 0.2; if(newScale > 20) newScale = 20;
+      let pos = getCanvasPos(e);
+      offsetX = pos.x - (pos.x - offsetX) * (newScale / scale);
+      offsetY = pos.y - (pos.y - offsetY) * (newScale / scale);
+      scale = newScale;
+      document.getElementById('zoomLvl').innerText = scale.toFixed(1) + 'x';
+      draw();
+    });
+
+    cvs.addEventListener('touchstart', (e) => {
+      if (e.touches.length === 2) {
+        initialPinchDist = Math.hypot(e.touches[0].pageX - e.touches[1].pageX, e.touches[0].pageY - e.touches[1].pageY);
+      } else if (e.touches.length === 1) {
+        isDraggingMap = true; 
+        let pos = getCanvasPos(e); lastDragX = pos.x; lastDragY = pos.y;
+      }
+    });
+
+    cvs.addEventListener('touchmove', (e) => {
+      e.preventDefault(); 
+      if (e.touches.length === 2) {
+        let dist = Math.hypot(e.touches[0].pageX - e.touches[1].pageX, e.touches[0].pageY - e.touches[1].pageY);
+        let newScale = scale * (dist / initialPinchDist);
+        initialPinchDist = dist;
+        if(newScale < 0.2) newScale = 0.2; if(newScale > 20) newScale = 20;
+        
+        let rect = cvs.getBoundingClientRect();
+        let scaleX = cvs.width / rect.width; let scaleY = cvs.height / rect.height;
+        let centerX = (((e.touches[0].clientX + e.touches[1].clientX)/2) - rect.left) * scaleX;
+        let centerY = (((e.touches[0].clientY + e.touches[1].clientY)/2) - rect.top) * scaleY;
+        
+        offsetX = centerX - (centerX - offsetX) * (newScale / scale);
+        offsetY = centerY - (centerY - offsetY) * (newScale / scale);
+        scale = newScale; document.getElementById('zoomLvl').innerText = scale.toFixed(1) + 'x'; draw();
+      } else if (e.touches.length === 1 && isDraggingMap) {
+        let pos = getCanvasPos(e);
+        offsetX += (pos.x - lastDragX); offsetY += (pos.y - lastDragY);
+        lastDragX = pos.x; lastDragY = pos.y; draw();
+      }
+    });
+
+    cvs.addEventListener('touchend', () => { isDraggingMap = false; });
+    cvs.addEventListener('pointerdown', (e) => {
+      if(e.pointerType === 'touch') return; 
+      isDraggingMap = true; let pos = getCanvasPos(e); lastDragX = pos.x; lastDragY = pos.y;
+    });
+    cvs.addEventListener('pointermove', (e) => {
+      if(e.pointerType === 'touch') return;
+      if (isDraggingMap) {
+        let pos = getCanvasPos(e);
+        offsetX += (pos.x - lastDragX); offsetY += (pos.y - lastDragY);
+        lastDragX = pos.x; lastDragY = pos.y; draw();
+      }
+    });
+    cvs.addEventListener('pointerup', (e) => { if(e.pointerType !== 'touch') isDraggingMap = false; });
+
+    cvs.addEventListener('click', (e) => {
+      if (originLat === 0) return alert("请先设置起航原点 (地图原点)！");
+      let pos = getCanvasPos(e);
+      let logicX = (pos.x - offsetX) / scale; let logicY = (pos.y - offsetY) / scale;
+
+      let hitWp = null;
+      for(let w of wps) { if (Math.hypot(w.x - logicX, w.y - logicY) < 30 / scale) { hitWp = w; break; } }
+
+      if (hitWp) {
+        selectedWp = hitWp;
+        let pop = document.getElementById('wpPopup');
+        document.getElementById('wpPopupText').innerText = "📍 选中航点 " + hitWp.id;
+        let rect = cvs.getBoundingClientRect();
+        let cssX = (hitWp.x * scale + offsetX) / (cvs.width / rect.width) + rect.left;
+        let cssY = (hitWp.y * scale + offsetY) / (cvs.height / rect.height) + rect.top;
+        pop.style.left = cssX + 'px'; pop.style.top = cssY + 'px'; pop.style.display = 'block';
+      } else {
+        closePopup(); wps.push({id: wpCounter++, x: logicX, y: logicY}); draw();
+      }
+    });
+
+    function closePopup() { document.getElementById('wpPopup').style.display = 'none'; selectedWp = null; }
+    
+    function undoLastWp() {
+      if(wps.length > 0) { wps.pop(); wpCounter--; draw(); closePopup(); }
+    }
+    
+    function deleteSelectedWp() {
+      if(selectedWp) { wps = wps.filter(w => w.id !== selectedWp.id); closePopup(); draw(); }
+    }
+
+    function saveRoute() {
+      if(wps.length === 0) return alert("地图上没有航点，无法保存！");
+      localStorage.setItem("boatSavedRoute", JSON.stringify(wps));
+      alert("✅ 航线已成功永久保存到本设备！");
+    }
+
+    function loadRoute() {
+      let saved = localStorage.getItem("boatSavedRoute");
+      if(saved) {
+        wps = JSON.parse(saved);
+        wpCounter = wps.length > 0 ? Math.max(...wps.map(w=>w.id)) + 1 : 1;
+        draw(); alert("📂 航线读取成功！");
+      } else { alert("未找到保存的航线数据。"); }
+    }
+
+    function xyToLatLng(px, py) {
+      return { lat: originLat + (-py / DEG_TO_M), lon: originLon + (px / (DEG_TO_M * Math.cos(originLat * Math.PI / 180))) };
+    }
+
+    // --- 统一巡航弹窗 ---
+    function openNavSetup() {
+      if(wps.length === 0) return alert("⚠️ 请先在地图上点击放置至少 1 个航点！");
+      document.getElementById('wpCountDisplay').innerText = wps.length;
+      document.getElementById('navSetupModal').style.display = 'flex';
+    }
+
+    function executePatrol() {
+      document.getElementById('navSetupModal').style.display = 'none';
+      let loops = parseInt(document.getElementById('patrolLoops').value);
+      if(loops < 1) loops = 1;
+      
+      autoRoute = [];
+      for(let i=0; i<loops; i++) { wps.forEach(w => autoRoute.push(xyToLatLng(w.x, w.y))); }
+      activateNavigation();
+    }
+
+    function activateNavigation() {
+      isNavigating = true; isRTH = false;
+      document.getElementById('btnNavToggle').style.display = 'block';
+      updateStatusUI();
+      alert("✅ 已接管底层动力，预测轨迹已在地图生成！");
+    }
+
+    function toggleAutoNav() {
+      if(isNavigating || isRTH) {
+        isNavigating = false; isRTH = false; 
+        sendWS("J,2048,2048"); 
+        document.getElementById('btnNavToggle').style.display = 'none';
+        updateStatusUI();
+        alert("⏹️ 已强制终止自动航线/返航。");
+      }
+    }
+
+    function clearWaypoints() { wps = []; wpCounter = 1; closePopup(); draw(); }
+
+    function triggerSmartRTH() {
+      if(trail.length === 0) return alert("没有历史轨迹可供原路返航！");
+      autoRoute = [];
+      for(let i = trail.length - 1; i >= 0; i -= 10) { autoRoute.push(xyToLatLng(trail[i].x, trail[i].y)); }
+      autoRoute.push(xyToLatLng(trail[0].x, trail[0].y)); 
+      closePopup(); 
+      isNavigating = true; isRTH = true;
+      document.getElementById('btnNavToggle').style.display = 'block';
+      updateStatusUI();
+      alert("🚨 开启循迹返航模式！");
+    }
+
+    const ws = new WebSocket('ws://' + location.hostname + ':81/');
+    ws.onopen = () => { document.getElementById('wsStatus').innerText = '已连接'; document.getElementById('wsStatus').style.color = '#4CAF50'; };
+    
+    ws.onmessage = (event) => {
+      let data = JSON.parse(event.data);
+      currentLat = data.lat; currentLon = data.lon; currentHeading = data.heading;
+
+      document.getElementById('sats').innerText = data.sats + " 颗";
+      document.getElementById('coords').innerText = data.lat.toFixed(6) + ", " + data.lon.toFixed(6);
+      
+      // 更新罗盘与速度
+      document.getElementById('heading').innerText = data.heading.toFixed(1) + "°";
+      document.getElementById('speed').innerText = data.speed.toFixed(1) + " km/h";
+
+      let rssi = data.rssi;
+      let rVal = document.getElementById('rssiVal'); let rIcon = document.getElementById('rssiIcon');
+      rVal.innerText = rssi + " dB";
+      
+      if (rssi >= -60 && rssi < 0) { rVal.style.color = '#4CAF50'; rIcon.innerText = '🟢'; } 
+      else if (rssi >= -75) { rVal.style.color = '#ffeb3b'; rIcon.innerText = '🟡'; } 
+      else if (rssi >= -85) { rVal.style.color = '#ff9800'; rIcon.innerText = '🟠'; } 
+      else { rVal.style.color = '#f44336'; rIcon.innerText = '🔴'; }
+
+      if (originLat !== 0 && currentLat !== 0) {
+        let px = (currentLon - originLon) * (DEG_TO_M * Math.cos(originLat * Math.PI / 180));
+        let py = -(currentLat - originLat) * DEG_TO_M;
+        
+        let shouldAdd = false;
+        if (trail.length === 0) shouldAdd = true;
+        else if(Math.hypot(trail[trail.length-1].x - px, trail[trail.length-1].y - py) > 1) shouldAdd = true;
+
+        if (shouldAdd) {
+            trail.push({x: px, y: py}); if(trail.length > 2000) trail.shift(); 
+        }
+      }
+      draw();
+    };
+
+    function getDistance(lat1, lon1, lat2, lon2) {
+      let dLat = (lat2 - lat1) * Math.PI / 180.0; let dLon = (lon2 - lon1) * Math.PI / 180.0;
+      let a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180.0)*Math.cos(lat2*Math.PI/180.0)*Math.sin(dLon/2)**2;
+      return 6371000.0 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+    }
+    function getBearing(lat1, lon1, lat2, lon2) {
+      let dLon = (lon2 - lon1) * Math.PI / 180.0;
+      let y = Math.sin(dLon) * Math.cos(lat2 * Math.PI / 180.0);
+      let x = Math.cos(lat1 * Math.PI / 180.0) * Math.sin(lat2 * Math.PI / 180.0) - Math.sin(lat1 * Math.PI / 180.0) * Math.cos(lat2 * Math.PI / 180.0) * Math.cos(dLon);
+      return (Math.atan2(y, x) * 180.0 / Math.PI + 360) % 360;
+    }
+
+    setInterval(() => {
+       if (!isNavigating || autoRoute.length === 0 || !webMotorState) return;
+       let target = autoRoute[0];
+       if (getDistance(currentLat, currentLon, target.lat, target.lon) < 2.5) { 
+          autoRoute.shift(); 
+          if (autoRoute.length === 0) {
+              isNavigating = false; isRTH = false; sendWS("J,2048,2048"); 
+              document.getElementById('btnNavToggle').style.display = 'none';
+              updateStatusUI();
+              alert("🏁 所有目标已送达！船只原地待命。"); return;
+          }
+          target = autoRoute[0]; 
+       }
+       let error = getBearing(currentLat, currentLon, target.lat, target.lon) - currentHeading;
+       if (error > 180) error -= 360; if (error < -180) error += 360;
+
+       let steerForce = error * 1.5; 
+       if (steerForce > 100) steerForce = 100; if (steerForce < -100) steerForce = -100;
+       
+       let baseThr = parseInt(document.getElementById('autoThrottle').value);
+       sendWS(`J,${Math.round(2048 + (steerForce * 20.48))},${Math.round(2048 - (baseThr * 20.48))}`);
+    }, 100);
+
+    function draw() {
+      ctx.save(); ctx.clearRect(0, 0, cvs.width, cvs.height);
+      ctx.translate(offsetX, offsetY); ctx.scale(scale, scale);
+
+      ctx.strokeStyle = '#222'; ctx.lineWidth = 1 / scale; 
+      for(let i=-2000; i<=2000; i+=10) {
+        ctx.beginPath(); ctx.moveTo(i, -2000); ctx.lineTo(i, 2000); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-2000, i); ctx.lineTo(2000, i); ctx.stroke();
+      }
+
+      if (originLat !== 0) {
+        ctx.fillStyle = '#4CAF50'; ctx.beginPath();
+        ctx.moveTo(0, -15/scale); ctx.lineTo(12/scale, -3/scale); ctx.lineTo(12/scale, 10/scale); ctx.lineTo(-12/scale, 10/scale); ctx.lineTo(-12/scale, -3/scale);
+        ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.font = "bold " + (14/scale) + "px Arial"; ctx.textAlign = "center"; ctx.fillText("H", 0, 6/scale);
+      }
+
+      if (trail.length > 1) {
+        ctx.strokeStyle = 'rgba(255, 235, 59, 0.6)'; ctx.lineWidth = 2 / scale;
+        ctx.beginPath(); ctx.moveTo(trail[0].x, trail[0].y);
+        for(let i = 1; i < trail.length; i++) ctx.lineTo(trail[i].x, trail[i].y);
+        ctx.stroke();
+      }
+      
+      if (wps.length > 0) {
+        if(wps.length > 1) {
+          ctx.strokeStyle = 'rgba(76, 175, 80, 0.5)'; ctx.lineWidth = 2 / scale; ctx.setLineDash([5/scale, 5/scale]);
+          ctx.beginPath(); ctx.moveTo(wps[0].x, wps[0].y);
+          for(let i=1; i<wps.length; i++) ctx.lineTo(wps[i].x, wps[i].y);
+          ctx.stroke(); ctx.setLineDash([]);
+        }
+        for(let i=0; i<wps.length; i++) {
+          let w = wps[i];
+          ctx.fillStyle = (selectedWp && selectedWp.id === w.id) ? '#ff9800' : '#4CAF50'; 
+          ctx.beginPath(); ctx.arc(w.x, w.y, 8/scale, 0, Math.PI*2); ctx.fill();
+          ctx.fillStyle = '#fff'; ctx.font = "bold " + (12/scale) + "px Arial"; ctx.textAlign = "center";
+          ctx.fillText(w.id, w.x, w.y - 12/scale);
+        }
+      }
+
+      if (isNavigating && autoRoute.length > 0) {
+        ctx.strokeStyle = isRTH ? '#ff9800' : '#f44336'; 
+        ctx.fillStyle = isRTH ? '#ff9800' : '#f44336'; 
+        ctx.lineWidth = 2 / scale;
+        let prev = trail.length > 0 ? trail[trail.length-1] : {x:0, y:0};
+        
+        autoRoute.forEach(ll => {
+           let vx = (ll.lon - originLon) * (DEG_TO_M * Math.cos(originLat * Math.PI / 180));
+           let vy = -(ll.lat - originLat) * DEG_TO_M;
+           ctx.beginPath(); ctx.setLineDash([8/scale, 6/scale]);
+           ctx.moveTo(prev.x, prev.y); ctx.lineTo(vx, vy); ctx.stroke(); ctx.setLineDash([]);
+           
+           let angle = Math.atan2(vy - prev.y, vx - prev.x);
+           ctx.beginPath(); ctx.moveTo(vx, vy);
+           ctx.lineTo(vx - Math.cos(angle - Math.PI/6) * (12/scale), vy - Math.sin(angle - Math.PI/6) * (12/scale));
+           ctx.lineTo(vx - Math.cos(angle + Math.PI/6) * (12/scale), vy - Math.sin(angle + Math.PI/6) * (12/scale));
+           ctx.closePath(); ctx.fill();
+           prev = {x: vx, y: vy};
+        });
+      }
+
+      let shipX = trail.length > 0 ? trail[trail.length-1].x : 0;
+      let shipY = trail.length > 0 ? trail[trail.length-1].y : 0;
+      
+      // 【全新实体船只箭头图标】 (完美映射当前罗盘方向)
+      ctx.save();
+      ctx.translate(shipX, shipY);
+      ctx.rotate(currentHeading * Math.PI / 180); // 根据真实航向旋转
+      ctx.beginPath();
+      ctx.moveTo(0, -16/scale);       // 船尖 (永远朝向北方 0度位置，靠 rotate 旋转)
+      ctx.lineTo(10/scale, 10/scale); // 右尾翼
+      ctx.lineTo(0, 4/scale);         // 尾部内凹槽
+      ctx.lineTo(-10/scale, 10/scale);// 左尾翼
+      ctx.closePath();
+      ctx.fillStyle = '#00bcd4';      // 船体用漂亮的青蓝色
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 1.5/scale;
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.restore();
+    }
+
+    function sendWS(msg) { if(ws.readyState === WebSocket.OPEN) ws.send(msg); }
+    function setOrigin() { originLat = currentLat; originLon = currentLon; trail = []; clearWaypoints(); document.getElementById('originStatus').innerText = "就绪"; draw(); }
+    
+    function toggleMotor() {
+      webMotorState = !webMotorState; 
+      let btn = document.getElementById('btnMotor');
+      if(webMotorState) { 
+        btn.className = "btn-green full-width"; btn.innerText = "⚡ 电机已解锁 (允许操作)"; 
+      } else { 
+        btn.className = "btn-red full-width"; btn.innerText = "🔒 电机已锁定 (点击解锁)"; 
+        isNavigating = false; isRTH = false; document.getElementById('btnNavToggle').style.display='none'; 
+      }
+      sendWS(`M,${webMotorState ? 1 : 0}`);
+      updateStatusUI();
+    }
+
+    const container = document.getElementById('joyContainer'); const stick = document.getElementById('joyStick');
+    let maxRadius = 80; let stickRadius = 25; let active = false;
+
+    function moveJoystick(x, y) {
+      if(isNavigating) { alert("自动巡航中手动摇杆已屏蔽！\n需手控请先点击【终止航线】"); return stopJoystick(); }
+      let dx = x - maxRadius; let dy = y - maxRadius;
+      let dist = Math.hypot(dx, dy);
+      if (dist > maxRadius - stickRadius) {
+        let angle = Math.atan2(dy, dx);
+        dx = Math.cos(angle) * (maxRadius - stickRadius); dy = Math.sin(angle) * (maxRadius - stickRadius);
+      }
+      stick.style.left = (dx + maxRadius - stickRadius) + 'px'; stick.style.top = (dy + maxRadius - stickRadius) + 'px';
+      sendWS(`J,${Math.round((dx / (maxRadius - stickRadius) * 2048) + 2048)},${Math.round((-dy / (maxRadius - stickRadius) * 2048) + 2048)}`); 
+    }
+    function stopJoystick() { if(active){ active = false; stick.style.left = '55px'; stick.style.top = '55px'; sendWS(`J,2048,2048`); } }
+
+    container.addEventListener('pointerdown', e => { active = true; moveJoystick(e.offsetX, e.offsetY); });
+    document.addEventListener('pointermove', e => { if(active) { let rect = container.getBoundingClientRect(); moveJoystick(e.clientX - rect.left, e.clientY - rect.top); } });
+    document.addEventListener('pointerup', stopJoystick);
+    document.addEventListener('pointercancel', stopJoystick);
+  </script>
+</body>
+</html>
+)rawliteral";
+
+// ===================== 底层数据分发 =====================
+
+int16_t calibrateJoystick(uint16_t raw, uint16_t center) {
+  int deadband = 150; int16_t val = 0;
+  if (raw > center - deadband && raw < center + deadband) val = 0;
+  else if (raw >= center + deadband) val = map(raw, center + deadband, 4095, 0, 100);
+  else val = map(raw, 0, center - deadband, -100, 0);
+  return (int16_t)((val / 100.0) * (val / 100.0) * (val / 100.0) * 100.0);
+}
+
+void sendPacket(uint16_t rx, uint16_t ry) {
+  pkt.seq++; pkt.en = motorEnabled ? 1 : 0; pkt.led = ledOn ? 1 : 0;
+  pkt.rawX = rx; pkt.rawY = ry;
+  int16_t st = calibrateJoystick(rx, CENTER_X); int16_t thr = calibrateJoystick(ry, CENTER_Y);
+  pkt.st  = INVERT_X ? -st : st; pkt.thr = INVERT_Y ? -thr : thr; pkt.nav_mode = 0; 
+  esp_now_send(BOAT_MAC, (uint8_t *)&pkt, sizeof(pkt));
+  if (pkt.cmd == 10 || pkt.cmd == 99) pkt.cmd = 0;
+}
+
+void onSent(const uint8_t *mac_addr, esp_now_send_status_t status) {}
+
+void onRecv(const esp_now_recv_info* info, const uint8_t* data, int len) {
+  if (len == sizeof(TelemetryPacket)) {
+    memcpy(&latestTele, data, sizeof(TelemetryPacket));
+    lastRssi = info->rx_ctrl->rssi; 
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_BTN_LED, INPUT_PULLUP);
+  pinMode(PIN_JOY_SW,  INPUT_PULLUP);
+  
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true);
+  delay(100);
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("Boat_Dashboard", "12345678"); 
+
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) { while (true) delay(1000); }
+ 
+  esp_now_register_send_cb((esp_now_send_cb_t)onSent);
+  esp_now_register_recv_cb(onRecv);
+
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, BOAT_MAC, 6);
+  peerInfo.channel = ESPNOW_CHANNEL;
+  peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
+
+  server.on("/", HTTP_GET, []() { server.send(200, "text/html", index_html); });
+  server.begin();
+
+  webSocket.begin();
+  webSocket.onEvent(webSocketEvent);
+  
+  motorEnabled = false; ledOn = false; pkt = {};
+}
+
+void loop() {
+  server.handleClient(); 
+  webSocket.loop(); 
+
+  static uint32_t lastSendMs = 0; static uint32_t lastWsPushMs = 0;
+  static uint32_t lastLedMs = 0; static uint32_t lastEnMs = 0;
+  uint32_t now = millis();
+
+  bool nowLedBtn = digitalRead(PIN_BTN_LED); static bool lastLedBtn = true;
+  if (lastLedBtn && !nowLedBtn && (now - lastLedMs > 200)) { ledOn = !ledOn; lastLedMs = now; sendPacket(CENTER_X, CENTER_Y); }
+  lastLedBtn = nowLedBtn;
+
+  bool nowJoyBtn = digitalRead(PIN_JOY_SW); static bool lastJoyBtn = true;
+  if (lastJoyBtn && !nowJoyBtn && (now - lastEnMs > 200)) { motorEnabled = !motorEnabled; lastEnMs = now; sendPacket(CENTER_X, CENTER_Y); }
+  lastJoyBtn = nowJoyBtn;
+
+  if (now - lastSendMs > 50) {
+    uint16_t rx = CENTER_X; uint16_t ry = CENTER_Y;
+    if (useVirtualJoy && (now - lastVirtualJoyMs < 800)) { rx = virtualX; ry = virtualY; } 
+    else { useVirtualJoy = false; rx = analogRead(PIN_JOY_X); ry = analogRead(PIN_JOY_Y); }
+    sendPacket(rx, ry); lastSendMs = now;
+  }
+
+  if (now - lastWsPushMs > 500) {
+    lastWsPushMs = now;
+    char json[512]; 
+    snprintf(json, sizeof(json), "{\"sats\":%d,\"lat\":%.6f,\"lon\":%.6f,\"heading\":%.2f,\"speed\":%.1f,\"battery_v\":%.2f,\"rssi\":%d,\"motor_en\":%d}",
+      latestTele.sats, latestTele.lat, latestTele.lon, latestTele.heading, latestTele.speed, latestTele.battery_v, lastRssi, motorEnabled ? 1 : 0);
+    webSocket.broadcastTXT(json); 
+  }
+}

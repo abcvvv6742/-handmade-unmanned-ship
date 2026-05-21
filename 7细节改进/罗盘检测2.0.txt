@@ -1,0 +1,96 @@
+#include <Wire.h>
+
+#define HMC5883L_ADDR 0x1E
+
+// 同步船v2.0 中的引脚定义
+static const int COMPASS_SDA = 16; 
+static const int COMPASS_SCL = 17;
+
+// 记录上一次的角度，用来判断是否卡死
+float lastHeading = -1.0;
+int stuckCounter = 0;
+
+// 把配置传感器的代码单独提取出来，做成一个“唤醒/复位”函数
+void initCompass() {
+  Serial.println("\n[SYSTEM] 正在向罗盘发送唤醒与配置指令...");
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(0x00); Wire.write(0x70); // 8样本平均, 15Hz
+  Wire.endTransmission();
+  
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(0x01); Wire.write(0xE0); // 设置最大量程
+  Wire.endTransmission();
+  
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(0x02); Wire.write(0x00); // 连续测量模式
+  Wire.endTransmission();
+  delay(100); // 给芯片一点反应时间
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\n===== 罗盘抗干扰自愈测试(v2.0适配版) =====");
+
+  // 使用最新设定的引脚初始化 I2C
+  Wire.begin(COMPASS_SDA, COMPASS_SCL);
+  Wire.setClock(100000);
+  
+  initCompass(); // 开机首次唤醒
+}
+
+void loop() {
+  // 1. 每次读取前，先试探一下 I2C 总线通不通
+  Wire.beginTransmission(HMC5883L_ADDR);
+  byte error = Wire.endTransmission();
+  
+  if (error != 0) {
+    Serial.println("🚨 [警告] 罗盘物理断开！请检查线缆...");
+    delay(500);
+    return; // 结束本次循环，重新试探
+  }
+
+  // 2. 如果线是通的，正常请求数据
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(0x03);
+  Wire.endTransmission();
+  Wire.requestFrom(HMC5883L_ADDR, 6);
+
+  if (Wire.available() >= 6) {
+    int16_t x = (int16_t)(Wire.read() << 8 | Wire.read());
+    int16_t z = (int16_t)(Wire.read() << 8 | Wire.read());
+    int16_t y = (int16_t)(Wire.read() << 8 | Wire.read());
+
+    // 计算角度
+    float heading = atan2(y, x) * 180 / PI;
+    if (heading < 0) heading += 360;
+
+    Serial.printf("X:%5d | Y:%5d | Z:%5d | 角度: %5.1f°\n", x, y, z, heading);
+
+    // ★ 3. 核心抗干扰逻辑：检测是否卡死或传感器失忆
+    if (x == 0 && y == 0) {
+      Serial.println("⚠️ [异常] 数据全为0，芯片处于休眠或死锁！尝试触发自愈合...");
+      initCompass(); // 重新发送配置唤醒
+    } 
+    else if (heading == lastHeading) {
+      // 如果连续读取的数据完全一样（精度到小数点后），说明卡死了
+      stuckCounter++;
+      if (stuckCounter > 5) { // 连续 5 次卡死
+        Serial.println("🔄 [异常] 数据卡死！传感器可能发生了瞬断重启。触发自愈合...");
+        initCompass(); // 重新唤醒
+        stuckCounter = 0;
+      }
+    } 
+    else {
+      // 数据正常变化，清零卡死计数器
+      stuckCounter = 0;
+      lastHeading = heading;
+    }
+  } else {
+    Serial.println("❌ [错误] 读取数据不完整！I2C 受到电磁干扰。");
+    // 遇到不完整读取，清除总线状态
+    Wire.flush();
+  }
+
+  delay(200); // 慢速打印，方便观察
+}

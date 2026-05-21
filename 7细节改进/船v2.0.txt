@@ -1,0 +1,330 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <Wire.h>
+#include <TinyGPS++.h>
+#include <HardwareSerial.h>
+
+// ================= 你原版的引脚配置 =================
+static const int ESC_L = 32;         
+static const int ESC_R = 33;        // 提示：原版设定的35引脚，测试时若电机不转可尝试换为其他支持PWM的引脚
+static const int PIN_LED = 19;      
+static const int GPS_RX = 26;       
+static const int GPS_TX = 27;       
+static const int COMPASS_SDA = 16; 
+static const int COMPASS_SCL = 17; 
+//static const int PIN_BATTERY = 35;  // 电池电压检测  在 ESP32 中，引脚 34、35、36、39 只能作为输入（Input Only），绝对不能用来输出 PWM 信号驱动电机！
+
+static const int PWM_FREQ  = 50;
+static const int PWM_RES   = 16;
+static const int PERIOD_US = 20000;
+static const int NEU = 1500;
+static const int FWD_L = 1200;   
+static const int FWD_R = 1800;   
+
+TinyGPSPlus gps;
+HardwareSerial gpsSerial(2);
+
+#define HMC5883L_ADDR 0x1E
+
+// === 【新增】罗盘抗干扰与自愈状态变量 ===
+float lastHeading = -1.0;
+int stuckCounter = 0;
+
+#pragma pack(push, 1)
+struct ControlPacket {
+  uint32_t seq; uint8_t en; uint8_t led;
+  int16_t thr; int16_t st; uint16_t rawX; uint16_t rawY;
+  uint8_t nav_mode; 
+  uint8_t cmd;      
+  uint8_t wp_count;    
+  float wps_lat[5]; 
+  float wps_lon[5];    
+};
+
+struct TelemetryPacket {
+  float lat; float lon; float heading;
+  int sats; float speed;
+  float battery_v;     
+};
+#pragma pack(pop)
+
+static ControlPacket lastPkt{};
+static volatile bool pktUpdated = false;
+static uint32_t lastRxMs = 0;
+
+static const uint8_t ESPNOW_CHANNEL = 1;
+uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+float currentHeading = 0.0;
+float currentLat = 0.0;
+float currentLon = 0.0;
+
+struct Waypoint { float lat; float lon; bool valid; };
+Waypoint homeWp = {0.0, 0.0, false};
+int currentWpIndex = 0;      
+bool isMissionDone = false;  
+
+bool isRthTriggered = false;
+uint32_t lastValidGpsTime = 0;
+float currentBatteryV = 0.0;
+static const float BATTERY_FAILSAFE_V = 6.8; 
+
+// ================= 【新增】罗盘自愈配置函数 =================
+void initCompass() {
+  Serial.println("\n[SYSTEM] 正在向罗盘发送唤醒与配置指令...");
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(0x00); Wire.write(0x70); // 8样本平均, 15Hz
+  Wire.endTransmission();
+  
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(0x01); Wire.write(0xE0); // 设置最大量程
+  Wire.endTransmission();
+  
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(0x02); Wire.write(0x00); // 连续测量模式
+  Wire.endTransmission();
+  delay(100); // 给芯片一点反应时间
+}
+
+// ================= 核心导航数学 =================
+float getDistance(float lat1, float lon1, float lat2, float lon2) {
+  float dLat = (lat2 - lat1) * PI / 180.0;
+  float dLon = (lon2 - lon1) * PI / 180.0;
+  lat1 = lat1 * PI / 180.0;
+  lat2 = lat2 * PI / 180.0;
+  float a = sin(dLat/2)*sin(dLat/2) + sin(dLon/2)*sin(dLon/2)*cos(lat1)*cos(lat2);
+  float c = 2 * atan2(sqrt(a), sqrt(1-a));
+  return 6371000.0 * c;
+}
+
+float getBearing(float lat1, float lon1, float lat2, float lon2) {
+  float dLon = (lon2 - lon1) * PI / 180.0;
+  lat1 = lat1 * PI / 180.0; lat2 = lat2 * PI / 180.0;
+  float y = sin(dLon) * cos(lat2);
+  float x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon);
+  float brng = atan2(y, x) * 180.0 / PI;
+  return fmod((brng + 360.0), 360.0);
+}
+
+float getHeadingError(float targetBearing, float currentHeading) {
+  float error = targetBearing - currentHeading;
+  if (error > 180.0) error -= 360.0;
+  if (error < -180.0) error += 360.0;
+  return error;
+}
+
+// ================= 动力驱动 =================
+static int backFromFwd(int fwdUs) { return 3000 - fwdUs; }
+static uint32_t usToDuty(int us) {
+  if (us < 500) us = 500; if (us > 2500) us = 2500;
+  return (uint32_t)(((uint64_t)us * ((1UL << PWM_RES) - 1)) / PERIOD_US);
+}
+static void writeUs(int pin, int us) { ledcWrite(pin, usToDuty(us)); }
+static void setMotorsUs(int usL, int usR) { writeUs(ESC_L, usL); writeUs(ESC_R, usR); }
+
+static int powerToUs(int motorFwdUs, int power) {
+  if (power == 0) return NEU;
+  int fwd = motorFwdUs;
+  int back = backFromFwd(motorFwdUs);
+  auto lerp = [](int a, int b, int t) -> int { return a + (b - a) * t / 100; };
+  if (power > 0) return lerp(NEU, fwd, power);
+  else return lerp(NEU, back, -power);
+}
+
+static void mixAndDrive(int16_t thr, int16_t st) {
+  int left  = (int)thr + (int)st;
+  int right = (int)thr - (int)st;
+  if (left > 100) left = 100; if (left < -100) left = -100;
+  if (right > 100) right = 100; if (right < -100) right = -100;
+  setMotorsUs(powerToUs(FWD_L, left), powerToUs(FWD_R, right));
+}
+
+void onRecv(const esp_now_recv_info* info, const uint8_t* data, int len) {
+  if (len != (int)sizeof(ControlPacket)) return;
+  memcpy((void*)&lastPkt, data, sizeof(ControlPacket));
+  pktUpdated = true; 
+  lastRxMs = millis(); 
+}
+
+// ================= 高效读取 GPS 函数 =================
+void smartFeedGPS() {
+  while (gpsSerial.available() > 0) {
+    gps.encode(gpsSerial.read());
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_LED, OUTPUT); digitalWrite(PIN_LED, LOW);
+  analogReadResolution(12);
+
+  ledcAttach(ESC_L, PWM_FREQ, PWM_RES); ledcAttach(ESC_R, PWM_FREQ, PWM_RES);
+  setMotorsUs(NEU, NEU);
+  gpsSerial.begin(9600, SERIAL_8N1, GPS_RX, GPS_TX);
+  
+  Wire.begin(COMPASS_SDA, COMPASS_SCL); 
+  Wire.setClock(100000); 
+
+  initCompass(); // 【新增】开机首次唤醒罗盘
+
+  WiFi.mode(WIFI_STA); WiFi.disconnect(true, true);
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) { while (true) delay(1000); }
+  
+  esp_now_register_recv_cb(onRecv);
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, broadcastAddress, 6);
+  peerInfo.channel = ESPNOW_CHANNEL; peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
+  Serial.println("[SYSTEM] 船端初始化完成，开始执行全速传感器环路...");
+}
+
+void loop() {
+  uint32_t now = millis();
+  
+  // 1. 绝对优先：疯狂读取 GPS 防止丢包
+  smartFeedGPS();
+
+  // 2. 处理电池电压
+//  static float smoothedAdc = 0;
+//  float rawAdc = analogRead(PIN_BATTERY);
+//  smoothedAdc = smoothedAdc * 0.9 + rawAdc * 0.1; 
+//  currentBatteryV = (smoothedAdc / 4095.0) * 3.3 * 6.0;
+
+  if (gps.location.isValid()) {
+    currentLat = gps.location.lat();
+    currentLon = gps.location.lng();
+    lastValidGpsTime = now;
+    if (!homeWp.valid && gps.satellites.value() >= 4) {
+      homeWp.lat = currentLat; homeWp.lon = currentLon;
+      homeWp.valid = true;
+    }
+  }
+
+  // 3. 接受控制指令
+  if (pktUpdated) {
+    pktUpdated = false;
+    digitalWrite(PIN_LED, lastPkt.led ? HIGH : LOW);
+    if (lastPkt.cmd == 10) { currentWpIndex = 0; isMissionDone = false; isRthTriggered = false; lastPkt.cmd = 0; }
+    if (lastPkt.cmd == 99) { isRthTriggered = true; lastPkt.cmd = 0; }
+  }
+
+  // ★★★ 4. 罗盘修复：带抗干扰自愈的非阻塞读取 ★★★
+  static uint32_t lastCompassMs = 0;
+  if (now - lastCompassMs > 200) { // 每 200ms 读一次
+    lastCompassMs = now;
+    
+    // 1) 试探 I2C 总线
+    Wire.beginTransmission(HMC5883L_ADDR);
+    byte error = Wire.endTransmission();
+    
+    if (error != 0) {
+      Serial.println("🚨 [警告] 罗盘物理断开！请检查线缆...");
+    } else {
+      // 2) 正常请求数据 (因初始化已设为连续测量模式，直接发0x03即可)
+      Wire.beginTransmission(HMC5883L_ADDR); 
+      Wire.write(0x03); 
+      Wire.endTransmission();
+      Wire.requestFrom(HMC5883L_ADDR, 6);
+      
+      if (Wire.available() >= 6) {
+        int16_t x = (int16_t)(Wire.read() << 8 | Wire.read());
+        int16_t z = (int16_t)(Wire.read() << 8 | Wire.read());
+        int16_t y = (int16_t)(Wire.read() << 8 | Wire.read());
+        
+        float heading = atan2(y, x) * 180 / PI;
+        if (heading < 0) heading += 360;
+
+        // 3) 核心抗干扰与防卡死逻辑
+        if (x == 0 && y == 0) {
+          Serial.println("⚠️ [异常] 数据全为0，芯片休眠或死锁！尝试自愈合...");
+          initCompass();
+        } 
+        else if (heading == lastHeading) {
+          stuckCounter++;
+          if (stuckCounter > 5) { 
+            Serial.println("🔄 [异常] 数据卡死！传感器可能瞬断。触发自愈合...");
+            initCompass();
+            stuckCounter = 0;
+          }
+        } 
+        else {
+          stuckCounter = 0;
+          lastHeading = heading;
+          currentHeading = heading; // 数据正常，更新给自动驾驶逻辑使用
+        }
+      } else {
+        Serial.println("❌ [错误] 读取数据不完整！I2C 受到电磁干扰。");
+        Wire.flush(); // 清除总线状态
+      }
+    }
+  }
+
+  // 5. 失控保护判定
+  if (lastPkt.nav_mode != 0 && !isRthTriggered) { 
+    if (currentBatteryV > 1.0 && currentBatteryV < BATTERY_FAILSAFE_V) { isRthTriggered = true; }
+    if (homeWp.valid && (now - lastValidGpsTime > 30000)) { isRthTriggered = true; }
+    if (homeWp.valid && (now - lastRxMs > 2500)) { isRthTriggered = true; }
+  }
+
+  // 6. 电机控制分配
+  if (lastPkt.en == 0) {
+    setMotorsUs(NEU, NEU);
+  } 
+  else if (lastPkt.nav_mode == 0 && !isRthTriggered) {
+    if (now - lastRxMs > 1500) mixAndDrive(0, 0);
+    else mixAndDrive(lastPkt.thr, lastPkt.st);
+  } 
+  else {
+    if (currentLat != 0.0) {
+      float targetLat = 0, targetLon = 0;
+      bool hasTarget = false;
+
+      if (isRthTriggered) {
+        if (homeWp.valid) { targetLat = homeWp.lat; targetLon = homeWp.lon; hasTarget = true; }
+        else { mixAndDrive(0, 0); }
+      } 
+      else if (lastPkt.nav_mode == 1 && currentWpIndex < lastPkt.wp_count) {
+        targetLat = lastPkt.wps_lat[currentWpIndex]; targetLon = lastPkt.wps_lon[currentWpIndex]; hasTarget = true;
+      } 
+      else {
+        if(!isMissionDone) { isMissionDone = true; }
+        mixAndDrive(0, 0); 
+      }
+
+      if (hasTarget) {
+        float dist = getDistance(currentLat, currentLon, targetLat, targetLon);
+        float bearing = getBearing(currentLat, currentLon, targetLat, targetLon);
+        float headingError = getHeadingError(bearing, currentHeading);
+
+        if (dist < 3.0) {
+          if (isRthTriggered) { mixAndDrive(0, 0); } 
+          else { currentWpIndex++; }
+        } else {
+          int16_t autoSteer = (int16_t)(headingError * 0.7); 
+          if (autoSteer > 45) autoSteer = 45;   
+          if (autoSteer < -45) autoSteer = -45;
+          int16_t autoThr = 35; 
+          mixAndDrive(autoThr, autoSteer);
+        }
+      }
+    } else {
+      mixAndDrive(0, 0);
+    }
+  }
+
+  // 7. 定时回传遥测数据 (每隔 500ms)
+  static uint32_t lastTelemetryMs = 0;
+  if (now - lastTelemetryMs > 500) {
+    lastTelemetryMs = now;
+    TelemetryPacket tele;
+    tele.heading = currentHeading;
+    tele.sats = gps.satellites.isValid() ? gps.satellites.value() : 0;
+    tele.lat = currentLat; tele.lon = currentLon;
+    tele.speed = gps.speed.isValid() ? gps.speed.kmph() : 0.0;
+    tele.battery_v = currentBatteryV; 
+    esp_now_send(broadcastAddress, (uint8_t *)&tele, sizeof(TelemetryPacket));
+  }
+}

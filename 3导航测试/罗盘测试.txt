@@ -1,0 +1,97 @@
+#include <Wire.h>
+
+#define HMC5883L_ADDR 0x1E
+
+void setup() {
+  Serial.begin(115200);
+  while (!Serial); // 等待串口开启
+  
+  // 1. 初始化 I2C (SDA=21, SCL=22)
+  Wire.begin(21, 22);
+  Wire.setClock(100000); 
+  delay(100);
+
+  Serial.println("\n===== HMC5883L 完整诊断工具 =====");
+
+  // 2. 检测芯片身份 ID (寄存器 10, 11, 12)
+  // 真正的 HMC5883L 应该返回 "H43"
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(10); 
+  Wire.endTransmission();
+  Wire.requestFrom(HMC5883L_ADDR, 3);
+  
+  Serial.print("芯片识别码 (ID): ");
+  if (Wire.available() >= 3) {
+    char id[4];
+    id[0] = Wire.read();
+    id[1] = Wire.read();
+    id[2] = Wire.read();
+    id[3] = '\0';
+    Serial.println(id);
+  } else {
+    Serial.println("无法读取 ID，请检查接线！");
+  }
+
+  // 3. 配置寄存器
+  // 配置 A: 8样本平均, 15Hz (0x70)
+  writeRegister(0x00, 0x70);
+  // 配置 B: 设置最大量程 (0xE0) 防止因为磁场太强而卡死
+  writeRegister(0x01, 0xE0); 
+  // 模式寄存器: 连续测量 (0x00)
+  writeRegister(0x02, 0x00);
+
+  Serial.println("初始化指令已发送，开始监控数据...");
+  Serial.println("---------------------------------");
+}
+
+void loop() {
+  // 4. 检查状态寄存器 (0x09)
+  // Bit 0 为 1 表示数据就绪 (Ready)
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(0x09);
+  Wire.endTransmission();
+  Wire.requestFrom(HMC5883L_ADDR, 1);
+  byte status = Wire.read();
+
+  // 5. 读取数据
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(0x03);
+  Wire.endTransmission();
+  Wire.requestFrom(HMC5883L_ADDR, 6);
+
+  if (Wire.available() >= 6) {
+    int16_t x = (int16_t)(Wire.read() << 8 | Wire.read());
+    int16_t z = (int16_t)(Wire.read() << 8 | Wire.read());
+    int16_t y = (int16_t)(Wire.read() << 8 | Wire.read());
+
+    // 计算角度
+    float heading = atan2(y, x) * 180 / PI;
+    if (heading < 0) heading += 360;
+
+    // 打印诊断信息
+    Serial.print("状态:"); Serial.print(status, BIN);
+    Serial.print(" | X:"); Serial.print(x);
+    Serial.print(" | Y:"); Serial.print(y);
+    Serial.print(" | Z:"); Serial.print(z);
+    Serial.print(" | 角度:"); Serial.print(heading);
+    Serial.println("°");
+
+    // 逻辑错误检测
+    if (x == -4096 || x == 4095) Serial.println(">> 警告: X轴磁场溢出！请远离电脑！");
+    if (x == 0 && y == 0) Serial.println(">> 错误: 读数全为0，可能芯片损坏或未激活");
+    
+  } else {
+    Serial.println(">> 错误: 丢失 I2C 连接！");
+  }
+
+  // 每秒读取 5 次
+  delay(1000);
+}
+
+// 通用的寄存器写入函数
+void writeRegister(byte reg, byte val) {
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}

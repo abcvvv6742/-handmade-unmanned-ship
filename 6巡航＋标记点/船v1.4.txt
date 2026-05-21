@@ -1,0 +1,200 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <Wire.h>
+#include <TinyGPS++.h>
+#include <HardwareSerial.h>
+
+static const int ESC_L = 5;     
+static const int ESC_R = 18;    
+static const int PIN_LED = 19;  
+static const int GPS_RX = 16;   
+static const int GPS_TX = 17;   
+static const int COMPASS_SDA = 21; 
+static const int COMPASS_SCL = 22; 
+
+static const int PWM_FREQ  = 50;
+static const int PWM_RES   = 16;
+static const int PERIOD_US = 20000;
+static const int NEU = 1500;
+static const int FWD_L = 1200;   
+static const int FWD_R = 1800;   
+
+TinyGPSPlus gps;
+HardwareSerial gpsSerial(2);
+#define HMC5883L_ADDR 0x1E
+
+// ===================== 数据包对齐 =====================
+#pragma pack(push, 1)
+struct ControlPacket {
+  uint32_t seq; uint8_t en; uint8_t led;
+  int16_t thr; int16_t st;
+  uint16_t rawX; uint16_t rawY;
+  uint8_t nav_mode; 
+  uint8_t cmd;      
+  float target_lat; 
+  float target_lon; 
+};
+struct TelemetryPacket {
+  float lat; float lon; float heading;
+  int sats; float speed;
+};
+#pragma pack(pop)
+
+static ControlPacket lastPkt{};
+static volatile bool pktUpdated = false;
+static uint32_t lastRxMs = 0;
+static const uint8_t ESPNOW_CHANNEL = 1;
+static const uint32_t FAILSAFE_MS = 1000; 
+uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+float currentHeading = 0.0;
+
+// ===================== 核心导航数学 =====================
+float getDistance(float lat1, float lon1, float lat2, float lon2) {
+  float dLat = (lat2 - lat1) * PI / 180.0;
+  float dLon = (lon2 - lon1) * PI / 180.0;
+  lat1 = lat1 * PI / 180.0; lat2 = lat2 * PI / 180.0;
+  float a = sin(dLat/2)*sin(dLat/2) + sin(dLon/2)*sin(dLon/2)*cos(lat1)*cos(lat2);
+  float c = 2 * atan2(sqrt(a), sqrt(1-a));
+  return 6371000.0 * c; // 返回米
+}
+
+float getBearing(float lat1, float lon1, float lat2, float lon2) {
+  float dLon = (lon2 - lon1) * PI / 180.0;
+  lat1 = lat1 * PI / 180.0; lat2 = lat2 * PI / 180.0;
+  float y = sin(dLon) * cos(lat2);
+  float x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon);
+  float brng = atan2(y, x) * 180.0 / PI;
+  return fmod((brng + 360.0), 360.0);
+}
+
+float getHeadingError(float targetBearing, float currentHeading) {
+  float error = targetBearing - currentHeading;
+  if (error > 180.0) error -= 360.0;
+  if (error < -180.0) error += 360.0;
+  return error;
+}
+
+// ===================== 动力驱动 =====================
+static int backFromFwd(int fwdUs) { return 3000 - fwdUs; }
+static uint32_t usToDuty(int us) {
+  if (us < 500) us = 500; if (us > 2500) us = 2500;
+  return (uint32_t)(((uint64_t)us * ((1UL << PWM_RES) - 1)) / PERIOD_US);
+}
+static void writeUs(int pin, int us) { ledcWrite(pin, usToDuty(us)); }
+static void setMotorsUs(int usL, int usR) { writeUs(ESC_L, usL); writeUs(ESC_R, usR); }
+
+static int powerToUs(int motorFwdUs, int power) {
+  if (power == 0) return NEU;
+  int fwd = motorFwdUs; int back = backFromFwd(motorFwdUs);
+  auto lerp = [](int a, int b, int t) -> int { return a + (b - a) * t / 100; };
+  if (power > 0) return lerp(NEU, fwd, power);
+  else return lerp(NEU, back, -power);
+}
+
+static void mixAndDrive(int16_t thr, int16_t st) {
+  int left  = (int)thr + (int)st; int right = (int)thr - (int)st;
+  if (left > 100) left = 100; if (left < -100) left = -100;
+  if (right > 100) right = 100; if (right < -100) right = -100;
+  setMotorsUs(powerToUs(FWD_L, left), powerToUs(FWD_R, right));
+}
+
+void onRecv(const esp_now_recv_info* info, const uint8_t* data, int len) {
+  if (len != (int)sizeof(ControlPacket)) return;
+  memcpy((void*)&lastPkt, data, sizeof(ControlPacket));
+  pktUpdated = true; lastRxMs = millis();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_LED, OUTPUT); digitalWrite(PIN_LED, LOW);
+  ledcAttach(ESC_L, PWM_FREQ, PWM_RES); ledcAttach(ESC_R, PWM_FREQ, PWM_RES);
+  setMotorsUs(NEU, NEU); 
+  
+  gpsSerial.begin(9600, SERIAL_8N1, GPS_RX, GPS_TX);
+  Wire.begin(COMPASS_SDA, COMPASS_SCL); Wire.setClock(100000); 
+
+  WiFi.mode(WIFI_STA); WiFi.disconnect(true, true);
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) { while (true) delay(1000); }
+  
+  esp_now_register_recv_cb(onRecv);
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, broadcastAddress, 6);
+  peerInfo.channel = ESPNOW_CHANNEL; peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
+}
+
+void loop() {
+  uint32_t now = millis();
+  static uint32_t lastTelemetryMs = 0;
+
+  while (gpsSerial.available() > 0) gps.encode(gpsSerial.read());
+  float currentLat = gps.location.isValid() ? gps.location.lat() : 0.0;
+  float currentLon = gps.location.isValid() ? gps.location.lng() : 0.0;
+
+  if (pktUpdated) {
+    pktUpdated = false;
+    digitalWrite(PIN_LED, lastPkt.led ? HIGH : LOW);
+  }
+
+  // 读取罗盘
+  Wire.beginTransmission(HMC5883L_ADDR); Wire.write(0x02); Wire.write(0x01); Wire.endTransmission();
+  delay(6); 
+  Wire.beginTransmission(HMC5883L_ADDR); Wire.write(0x03); Wire.endTransmission();
+  Wire.requestFrom(HMC5883L_ADDR, 6);
+  if (Wire.available() >= 6) {
+    int16_t x = (int16_t)(Wire.read() << 8 | Wire.read());
+    int16_t z = (int16_t)(Wire.read() << 8 | Wire.read());
+    int16_t y = (int16_t)(Wire.read() << 8 | Wire.read());
+    currentHeading = atan2(y, x) * 180 / PI;
+    if (currentHeading < 0) currentHeading += 360;
+  }
+
+  // ================= 驾驶逻辑 =================
+  if (now - lastRxMs > FAILSAFE_MS || lastPkt.en == 0) {
+    setMotorsUs(NEU, NEU); // 停车
+  } 
+  else if (lastPkt.nav_mode == 0) {
+    // 手动模式
+    mixAndDrive(lastPkt.thr, lastPkt.st);
+  } 
+  else if (lastPkt.nav_mode == 1 && lastPkt.cmd == 10) {
+    // 自动巡航模式 (且收到了目标航点)
+    if (gps.location.isValid() && currentLat != 0.0) {
+      float dist = getDistance(currentLat, currentLon, lastPkt.target_lat, lastPkt.target_lon);
+      float bearing = getBearing(currentLat, currentLon, lastPkt.target_lat, lastPkt.target_lon);
+      float headingError = getHeadingError(bearing, currentHeading);
+
+      // 到达判定：小于 3 米
+      if (dist < 3.0) {
+        mixAndDrive(0, 0);
+        Serial.println("[NAV] 到达目标点，自动停船。");
+      } else {
+        // PID 自动打方向 (P控制)
+        int16_t autoSteer = (int16_t)(headingError * 0.7); // 0.7 是转向灵敏度
+        if (autoSteer > 45) autoSteer = 45;   // 限制最大转向角，防原地打转
+        if (autoSteer < -45) autoSteer = -45;
+        
+        // 直行推力
+        int16_t autoThr = 35; // 35% 动力缓慢巡航
+
+        mixAndDrive(autoThr, autoSteer);
+      }
+    } else {
+      mixAndDrive(0, 0); // 无 GPS 信号，禁止瞎跑
+    }
+  }
+
+  // 定时发送遥测
+  if (now - lastTelemetryMs > 500) {
+    lastTelemetryMs = now;
+    TelemetryPacket tele;
+    tele.heading = currentHeading;
+    tele.sats = gps.satellites.isValid() ? gps.satellites.value() : 0;
+    tele.lat = currentLat; tele.lon = currentLon;
+    tele.speed = gps.speed.isValid() ? gps.speed.kmph() : 0.0;
+    esp_now_send(broadcastAddress, (uint8_t *)&tele, sizeof(TelemetryPacket));
+  }
+}

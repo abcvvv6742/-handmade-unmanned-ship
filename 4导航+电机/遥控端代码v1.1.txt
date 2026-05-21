@@ -1,0 +1,114 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+
+static const int PIN_BTN_LED = 23;
+static const int PIN_JOY_X   = 32;
+static const int PIN_JOY_Y   = 34;
+static const int PIN_JOY_SW  = 25;
+
+// === ★ 经过测试的正确方向映射 ★ ===
+static const bool INVERT_X = true; // 推左向左，推右向右
+static const bool INVERT_Y = true;  // 推前前进，推后后退
+
+// === ★ 3.3V 供电后的理论中心点 ★ ===
+// 供电恢复 3.3V 后，中心值应在 2048 左右。
+static const uint16_t CENTER_X = 2048; 
+static const uint16_t CENTER_Y = 2048; 
+
+static const uint8_t ESPNOW_CHANNEL = 1;
+static uint8_t BOAT_MAC[6] = {0x44, 0x1D, 0x64, 0xD3, 0xF2, 0x58}; 
+
+#pragma pack(push, 1)
+struct ControlPacket {
+  uint32_t seq; uint8_t en; uint8_t led;
+  int16_t thr; int16_t st;
+  uint16_t rawX; uint16_t rawY;
+};
+#pragma pack(pop)
+
+ControlPacket pkt;
+bool motorEnabled = false;
+bool ledOn = false;
+
+// 核心校准与死区函数
+int16_t calibrateJoystick(uint16_t raw, uint16_t center) {
+  int deadband = 150; // 死区，防止松手抖动
+  if (raw > center - deadband && raw < center + deadband) return 0;
+  if (raw >= center + deadband) return map(raw, center + deadband, 4095, 0, 100);
+  else return map(raw, 0, center - deadband, -100, 0);
+}
+
+void onSent(const uint8_t *mac_addr, esp_now_send_status_t status) {}
+
+void setupEspNow() {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true, true);
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) { while (true) delay(1000); }
+  esp_now_register_send_cb((esp_now_send_cb_t)onSent);
+
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, BOAT_MAC, 6);
+  peerInfo.channel = ESPNOW_CHANNEL;
+  peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
+}
+
+void sendPacket(uint16_t rx, uint16_t ry, const char* msg = "") {
+  pkt.seq++;
+  pkt.en   = motorEnabled ? 1 : 0;
+  pkt.led  = ledOn ? 1 : 0;
+  pkt.rawX = rx;
+  pkt.rawY = ry;
+  
+  int16_t calculated_st = calibrateJoystick(rx, CENTER_X);
+  int16_t calculated_thr = calibrateJoystick(ry, CENTER_Y);
+  
+  pkt.st  = INVERT_X ? -calculated_st : calculated_st;
+  pkt.thr = INVERT_Y ? -calculated_thr : calculated_thr;
+
+  esp_now_send(BOAT_MAC, (uint8_t *)&pkt, sizeof(pkt));
+  Serial.printf("[TX] seq=%lu en=%d led=%d thr=%d st=%d rawX=%u rawY=%u %s\n",
+                pkt.seq, pkt.en, pkt.led, pkt.thr, pkt.st, rx, ry, msg);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_BTN_LED, INPUT_PULLUP);
+  pinMode(PIN_JOY_SW,  INPUT_PULLUP);
+  setupEspNow();
+  motorEnabled = false; ledOn = false; pkt = {};
+}
+
+void loop() {
+  static uint32_t lastSendMs = 0;
+  static uint32_t lastLedMs = 0;
+  static uint32_t lastEnMs  = 0;
+  uint32_t now = millis();
+
+  // LED 按钮逻辑
+  bool nowLedBtn = digitalRead(PIN_BTN_LED);
+  static bool lastLedBtn = true;
+  if (lastLedBtn && !nowLedBtn && (now - lastLedMs > 200)) {
+    ledOn = !ledOn; lastLedMs = now; sendPacket(CENTER_X, CENTER_Y);
+  }
+  lastLedBtn = nowLedBtn;
+
+  // 电机解锁按钮逻辑
+  bool nowJoyBtn = digitalRead(PIN_JOY_SW);
+  static bool lastJoyBtn = true;
+  if (lastJoyBtn && !nowJoyBtn && (now - lastEnMs > 200)) {
+    motorEnabled = !motorEnabled; lastEnMs = now; sendPacket(CENTER_X, CENTER_Y);
+  }
+  lastJoyBtn = nowJoyBtn;
+
+  // 读取摇杆发送数据
+  if (now - lastSendMs > 50) {
+    uint16_t rx = analogRead(PIN_JOY_X);
+    uint16_t ry = analogRead(PIN_JOY_Y);
+    sendPacket(rx, ry);
+    lastSendMs = now;
+  }
+}

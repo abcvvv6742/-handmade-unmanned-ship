@@ -1,0 +1,20 @@
+（前）
+text
+[TX] seq=9373 en=1 led=0 thr=100 st=0 rawX=2730 rawY=0
+[TX] seq=9374 en=1 led=0 thr=100 st=0 rawX=2736 rawY=0
+[TX] seq=9375 en=1 led=0 thr=100 st=0 rawX=2722 rawY=0
+（左）
+text
+[TX] seq=9763 en=1 led=0 thr=0 st=100 rawX=0 rawY=2759
+[TX] seq=9764 en=1 led=0 thr=0 st=100 rawX=0 rawY=2766
+[TX] seq=9765 en=1 led=0 thr=0 st=100 rawX=0 rawY=2768
+（后）
+text
+[TX] seq=9982 en=1 led=0 thr=-100 st=0 rawX=2770 rawY=4095
+[TX] seq=9983 en=1 led=0 thr=-100 st=0 rawX=2770 rawY=4095
+[TX] seq=9984 en=1 led=0 thr=-100 st=0 rawX=2770 rawY=4095
+（右）
+text
+[TX] seq=10450 en=1 led=0 thr=-100 st=0 rawX=2770 rawY=4095
+[TX] seq=10451 en=1 led=0 thr=-100 st=0 rawX=2770 rawY=4095
+[TX] seq=10452 en=1 led=0 thr=-100 st=0 rawX=2770 rawY=4095

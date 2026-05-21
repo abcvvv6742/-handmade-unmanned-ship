@@ -1,0 +1,180 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+
+// ===================== 船端硬件引脚 =====================
+static const int ESC_L = 5;     // 左推进器信号（你测试可用）
+static const int ESC_R = 18;    // 右推进器信号（你测试可用）
+static const int PIN_LED = 19;  // 船端LED（你说要被遥控端控制）
+
+// 如果你这个LED是“低电平亮”，把这个改成 true
+static const bool LED_ACTIVE_LOW = false;
+
+// ===================== PWM（保持与你测试一致） =====================
+static const int PWM_FREQ  = 50;
+static const int PWM_RES   = 16;
+static const int PERIOD_US = 20000;
+
+static const int NEU = 1500;
+
+// ★★★ 与你测试代码一致：前进定义（让两侧风向都朝船尾） ★★★
+static const int FWD_L = 1200;   // 左前进
+static const int FWD_R = 1800;   // 右前进
+
+static int backFromFwd(int fwdUs) { return 3000 - fwdUs; }
+
+static uint32_t usToDuty(int us) {
+  if (us < 500)  us = 500;
+  if (us > 2500) us = 2500;
+  uint32_t maxDuty = (1UL << PWM_RES) - 1;
+  return (uint32_t)(((uint64_t)us * maxDuty) / PERIOD_US);
+}
+
+static void writeUs(int pin, int us) {
+  ledcWrite(pin, usToDuty(us));   // core 3.x：对 pin 写
+}
+
+static void setMotorsUs(int usL, int usR) {
+  writeUs(ESC_L, usL);
+  writeUs(ESC_R, usR);
+}
+
+// ===================== ESP-NOW 数据包（与遥控端一致） =====================
+#pragma pack(push, 1)
+struct ControlPacket {
+  uint32_t seq;
+  uint8_t  en;
+  uint8_t  led;
+  int16_t  thr;   // -100..100
+  int16_t  st;    // -100..100
+  uint16_t rawX;
+  uint16_t rawY;
+};
+#pragma pack(pop)
+
+static ControlPacket lastPkt{};
+static volatile bool pktUpdated = false;
+static uint32_t lastRxMs = 0;
+
+static const uint8_t ESPNOW_CHANNEL = 1;
+static const uint32_t FAILSAFE_MS = 300; // 超过300ms没收到包 -> 停止
+
+// 把 -100..100 的“力度”映射到 某电机的 forward/back 微秒输出
+static int powerToUs(int motorFwdUs, int power /*-100..100*/) {
+  if (power == 0) return NEU;
+
+  int fwd = motorFwdUs;
+  int back = backFromFwd(motorFwdUs);
+
+  // 线性插值：从 NEU 到目标
+  auto lerp = [](int a, int b, int t /*0..100*/) -> int {
+    return a + (b - a) * t / 100;
+  };
+
+  if (power > 0)  return lerp(NEU, fwd,  power);
+  else            return lerp(NEU, back, -power);
+}
+
+// 混控：thr前后，st左右
+static void mixAndDrive(int16_t thr, int16_t st) {
+  // 典型差速：左 = thr + st，右 = thr - st
+  int left  = (int)thr + (int)st;
+  int right = (int)thr - (int)st;
+
+  // 限幅到 -100..100
+  if (left  > 100) left  = 100;
+  if (left  < -100) left = -100;
+  if (right > 100) right = 100;
+  if (right < -100) right = -100;
+
+  int usL = powerToUs(FWD_L, left);
+  int usR = powerToUs(FWD_R, right);
+
+  setMotorsUs(usL, usR);
+
+  Serial.printf("[BOAT] seq=%lu en=%u led=%u thr=%d st=%d | Lpow=%d Rpow=%d | Lus=%d Rus=%d\n",
+                (unsigned long)lastPkt.seq, lastPkt.en, lastPkt.led, thr, st,
+                left, right, usL, usR);
+}
+
+static void setLed(bool on) {
+  if (LED_ACTIVE_LOW) digitalWrite(PIN_LED, on ? LOW : HIGH);
+  else                digitalWrite(PIN_LED, on ? HIGH : LOW);
+}
+
+// ===================== ESP-NOW 接收回调（core 3.x） =====================
+void onRecv(const esp_now_recv_info* info, const uint8_t* data, int len) {
+  if (len != (int)sizeof(ControlPacket)) return;
+  memcpy((void*)&lastPkt, data, sizeof(ControlPacket));
+  pktUpdated = true;
+  lastRxMs = millis();
+}
+
+static void setupEspNow() {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true, true);
+
+  Serial.print("[BOAT] MAC = ");
+  Serial.println(WiFi.macAddress());
+
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[BOAT][ERR] esp_now_init failed");
+    while (true) delay(1000);
+  }
+
+  esp_now_register_recv_cb(onRecv);
+
+  Serial.println("[BOAT] RX ready.");
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(800);
+
+  pinMode(PIN_LED, OUTPUT);
+  setLed(false);                 // 上电默认灭（避免你遇到的常亮问题）
+
+  // PWM：保持与你测试一致
+  ledcAttach(ESC_L, PWM_FREQ, PWM_RES);
+  ledcAttach(ESC_R, PWM_FREQ, PWM_RES);
+
+  // 先停
+  setMotorsUs(NEU, NEU);
+  delay(500);
+
+  setupEspNow();
+  lastRxMs = millis();
+
+  Serial.println("[BOAT] Boot OK. Motors neutral. Waiting packets...");
+}
+
+void loop() {
+  uint32_t now = millis();
+
+  // 失控保护：太久没收到包 -> 停车
+  if (now - lastRxMs > FAILSAFE_MS) {
+    setMotorsUs(NEU, NEU);
+    // 你也可以选择：失控时LED灭
+    // setLed(false);
+    return;
+  }
+
+  // 收到新包才更新输出（减少串口刷屏也更稳定）
+  if (pktUpdated) {
+    pktUpdated = false;
+
+    // LED
+    setLed(lastPkt.led != 0);
+
+    // 电机使能
+    if (lastPkt.en == 0) {
+      setMotorsUs(NEU, NEU);
+      Serial.printf("[BOAT] seq=%lu en=0 -> STOP\n", (unsigned long)lastPkt.seq);
+    } else {
+      mixAndDrive(lastPkt.thr, lastPkt.st);
+    }
+  }
+}

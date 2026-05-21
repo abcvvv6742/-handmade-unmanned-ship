@@ -1,0 +1,51 @@
+船端 ESP32 接线规划
+功能	GPIO
+左电调	D5
+右电调	D18
+LED	D19
+GPS RX	D16
+GPS TX	D17
+罗盘 SDA	D21
+罗盘 SCL	D22
+
+
+具体接线方法
+1️⃣ 电调接线（不变）
+
+电调三线：
+
+电调线	接哪里
+棕色	GND
+黄色	PWM信号（D5 / D18）
+红色	不接
+
+
+2️⃣ LED
+
+LED：
+
+LED脚	接哪里
+长脚	D19
+短脚	GND
+
+记得串 220Ω 电阻。
+
+3️⃣ GPS接线（UART）
+GPS	ESP32
+VCC	5V
+GND	GND
+TX	D16
+RX	D17
+
+
+
+4️⃣ 罗盘接线（I2C）
+HMC5883L	ESP32
+VCC	3.3V
+GND	GND
+SDA	D21
+SCL	D22
+
+
+
+罗盘：Found I2C device at 0x1E

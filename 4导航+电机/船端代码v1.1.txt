@@ -1,0 +1,203 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <Wire.h>             // 罗盘 I2C
+#include <TinyGPS++.h>        // GPS
+#include <HardwareSerial.h>   // GPS 串口
+
+// ===================== 船端硬件引脚配置 =====================
+static const int ESC_L = 5;     // 左推进器
+static const int ESC_R = 18;    // 右推进器
+static const int PIN_LED = 19;  // 船端LED
+static const int GPS_RX = 16;   // GPS TX接ESP32的D16 (RX2)
+static const int GPS_TX = 17;   // GPS RX接ESP32的D17 (TX2)
+static const int COMPASS_SDA = 21; // 罗盘 SDA
+static const int COMPASS_SCL = 22; // 罗盘 SCL
+
+static const bool LED_ACTIVE_LOW = false; // 高电平亮
+
+// ===================== PWM 与 动力参数 =====================
+static const int PWM_FREQ  = 50;
+static const int PWM_RES   = 16;
+static const int PERIOD_US = 20000;
+static const int NEU = 1500;
+static const int FWD_L = 1200;   // 左前进 (根据你的物理朝向测试结果)
+static const int FWD_R = 1800;   // 右前进
+
+// ===================== 导航模块对象 =====================
+TinyGPSPlus gps;
+HardwareSerial gpsSerial(2);
+#define HMC5883L_ADDR 0x1E
+
+// ===================== ESP-NOW 数据包 =====================
+#pragma pack(push, 1)
+struct ControlPacket {
+  uint32_t seq;
+  uint8_t  en;
+  uint8_t  led;
+  int16_t  thr;   // -100..100
+  int16_t  st;    // -100..100
+  uint16_t rawX;
+  uint16_t rawY;
+};
+#pragma pack(pop)
+
+static ControlPacket lastPkt{};
+static volatile bool pktUpdated = false;
+static uint32_t lastRxMs = 0;
+static const uint8_t ESPNOW_CHANNEL = 1;
+static const uint32_t FAILSAFE_MS = 300; // 失控保护时间
+
+// ===================== 动力换算函数 =====================
+static int backFromFwd(int fwdUs) { return 3000 - fwdUs; }
+
+static uint32_t usToDuty(int us) {
+  if (us < 500)  us = 500;
+  if (us > 2500) us = 2500;
+  uint32_t maxDuty = (1UL << PWM_RES) - 1;
+  return (uint32_t)(((uint64_t)us * maxDuty) / PERIOD_US);
+}
+
+static void writeUs(int pin, int us) { ledcWrite(pin, usToDuty(us)); }
+static void setMotorsUs(int usL, int usR) { writeUs(ESC_L, usL); writeUs(ESC_R, usR); }
+
+static int powerToUs(int motorFwdUs, int power) {
+  if (power == 0) return NEU;
+  int fwd = motorFwdUs;
+  int back = backFromFwd(motorFwdUs);
+  auto lerp = [](int a, int b, int t) -> int { return a + (b - a) * t / 100; };
+  if (power > 0)  return lerp(NEU, fwd,  power);
+  else            return lerp(NEU, back, -power);
+}
+
+static void mixAndDrive(int16_t thr, int16_t st) {
+  int left  = (int)thr + (int)st;
+  int right = (int)thr - (int)st;
+  if (left  > 100) left  = 100;
+  if (left  < -100) left = -100;
+  if (right > 100) right = 100;
+  if (right < -100) right = -100;
+
+  int usL = powerToUs(FWD_L, left);
+  int usR = powerToUs(FWD_R, right);
+  setMotorsUs(usL, usR);
+}
+
+static void setLed(bool on) {
+  if (LED_ACTIVE_LOW) digitalWrite(PIN_LED, on ? LOW : HIGH);
+  else                digitalWrite(PIN_LED, on ? HIGH : LOW);
+}
+
+// ===================== 罗盘 I2C 写入函数 =====================
+void writeRegister(byte reg, byte val) {
+  Wire.beginTransmission(HMC5883L_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+// ===================== ESP-NOW 接收回调 =====================
+void onRecv(const esp_now_recv_info* info, const uint8_t* data, int len) {
+  if (len != (int)sizeof(ControlPacket)) return;
+  memcpy((void*)&lastPkt, data, sizeof(ControlPacket));
+  pktUpdated = true;
+  lastRxMs = millis();
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(800);
+
+  // 1. 初始化 LED 与 PWM
+  pinMode(PIN_LED, OUTPUT);
+  setLed(false);
+  ledcAttach(ESC_L, PWM_FREQ, PWM_RES);
+  ledcAttach(ESC_R, PWM_FREQ, PWM_RES);
+  setMotorsUs(NEU, NEU); // 电机初始中立
+  
+  // 2. 初始化 GPS
+  gpsSerial.begin(9600, SERIAL_8N1, GPS_RX, GPS_TX);
+  Serial.println("[SYSTEM] GPS Serial Started.");
+
+  // 3. 初始化 HMC5883L 罗盘
+  Wire.begin(COMPASS_SDA, COMPASS_SCL);
+  Wire.setClock(100000); 
+  writeRegister(0x00, 0x70); // 8样本平均, 15Hz
+  writeRegister(0x01, 0xE0); // 最大量程
+  writeRegister(0x02, 0x00); // 连续测量模式
+  Serial.println("[SYSTEM] HMC5883L Compass Initialized.");
+
+  // 4. 初始化 ESP-NOW
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true, true);
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[ERR] esp_now_init failed");
+    while (true) delay(1000);
+  }
+  esp_now_register_recv_cb(onRecv);
+  
+  lastRxMs = millis();
+  Serial.println("[SYSTEM] Boat Node Boot OK. Waiting for packets...");
+}
+
+void loop() {
+  uint32_t now = millis();
+  static uint32_t lastNavPrintMs = 0;
+
+  // ----------------- 1. 失控保护逻辑 -----------------
+  if (now - lastRxMs > FAILSAFE_MS) {
+    setMotorsUs(NEU, NEU); // 停车
+  } else if (pktUpdated) {
+    // ----------------- 2. 遥控指令执行 -----------------
+    pktUpdated = false;
+    setLed(lastPkt.led != 0);
+    if (lastPkt.en == 0) {
+      setMotorsUs(NEU, NEU);
+    } else {
+      mixAndDrive(lastPkt.thr, lastPkt.st);
+    }
+  }
+
+  // ----------------- 3. 持续接收 GPS 数据 (不可阻塞) -----------------
+  while (gpsSerial.available() > 0) {
+    gps.encode(gpsSerial.read());
+  }
+
+  // ----------------- 4. 测试与诊断 (每 1000ms 打印一次) -----------------
+  if (now - lastNavPrintMs > 1000) {
+    lastNavPrintMs = now;
+    
+    Serial.println("\n--- [DIAGNOSTICS TEST] ---");
+    
+    // [测试 1: 遥控与动力状态]
+    Serial.printf("[MOTOR] Enable:%d | Thr:%d St:%d\n", lastPkt.en, lastPkt.thr, lastPkt.st);
+
+    // [测试 2: 罗盘数据读取]
+    Wire.beginTransmission(HMC5883L_ADDR);
+    Wire.write(0x03);
+    Wire.endTransmission();
+    Wire.requestFrom(HMC5883L_ADDR, 6);
+    if (Wire.available() >= 6) {
+      int16_t x = (int16_t)(Wire.read() << 8 | Wire.read());
+      int16_t z = (int16_t)(Wire.read() << 8 | Wire.read());
+      int16_t y = (int16_t)(Wire.read() << 8 | Wire.read());
+      float heading = atan2(y, x) * 180 / PI;
+      if (heading < 0) heading += 360;
+      Serial.printf("[COMPASS] X:%d Y:%d Z:%d | Heading: %.2f°\n", x, y, z, heading);
+      if (x == -4096 || x == 4095) Serial.println("  >> WARN: Compass Overflows! (Magnetic field too strong)");
+    } else {
+      Serial.println("[COMPASS] ERR: I2C Connection Lost!");
+    }
+
+    // [测试 3: GPS 数据读取]
+    if (gps.location.isValid()) {
+      Serial.printf("[GPS] Lat: %.6f | Lon: %.6f | Sats: %d | Speed: %.2f km/h\n", 
+                    gps.location.lat(), gps.location.lng(), gps.satellites.value(), gps.speed.kmph());
+    } else {
+      Serial.println("[GPS] Searching for satellites... (Ensure you are outdoors!)");
+    }
+    Serial.println("--------------------------");
+  }
+}

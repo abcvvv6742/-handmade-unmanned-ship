@@ -1,0 +1,26 @@
+#include <Arduino.h>
+#include <HardwareSerial.h>
+
+static const int GPS_RX_PIN = 26; // 必须接 GPS 的 TX
+static const int GPS_TX_PIN = 27; // 必须接 GPS 的 RX
+
+HardwareSerial gpsSerial(2);
+
+void setup() {
+  // 1. 设定 ESP32 与 电脑 的波特率 (永远保持 115200)
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\n[系统] 电脑与ESP32通信正常！");
+  Serial.println("[系统] 准备以 9600 波特率倾听 GPS...\n");
+
+  // 2. 设定 ESP32 与 GPS 的波特率 (这里设为说明书标称的 9600)
+  gpsSerial.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+}
+
+void loop() {
+  // 只要 GPS 发了数据，ESP32 就原封不动传给电脑
+  if (gpsSerial.available()) {
+    char c = gpsSerial.read();
+    Serial.print(c);
+  }
+}

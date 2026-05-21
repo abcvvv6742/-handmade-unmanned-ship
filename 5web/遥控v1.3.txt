@@ -1,0 +1,300 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <WebServer.h> // 引入 Web 服务器库
+
+// ===================== 硬件引脚 =====================
+static const int PIN_BTN_LED = 23;
+static const int PIN_JOY_X   = 32;
+static const int PIN_JOY_Y   = 34;
+static const int PIN_JOY_SW  = 25;
+
+// 新增导航模式按键引脚 (INPUT_PULLUP 低电平触发)
+static const int BTN_MODE_MANUAL = 13; // 切回手动
+static const int BTN_MODE_AUTO   = 14; // 开始巡航
+static const int BTN_MODE_RTH    = 15; // 一键返航
+static const int BTN_SAVE_HOME   = 27; // 记录返航点
+
+// ===================== 方向与摇杆 =====================
+static const bool INVERT_X = false; 
+static const bool INVERT_Y = true;  
+static const uint16_t CENTER_X = 2048; 
+static const uint16_t CENTER_Y = 2048; 
+
+// ===================== ESP-NOW与网络配置 =====================
+static const uint8_t ESPNOW_CHANNEL = 1;
+static uint8_t BOAT_MAC[6] = {0x44, 0x1D, 0x64, 0xD3, 0xF2, 0x58}; 
+
+// Web 服务器运行在 80 端口
+WebServer server(80);
+
+// ===================== 导航模式与指令定义 =====================
+int currentNavMode = 0; // 0=手动(默认), 1=自动巡航, 2=一键返航
+int pendingCmd = 0;     // 待执行指令，99=记录Home点
+
+#pragma pack(push, 1)
+struct ControlPacket {
+  uint32_t seq; uint8_t en; uint8_t led;
+  int16_t thr; int16_t st;
+  uint16_t rawX; uint16_t rawY;
+  uint8_t nav_mode;    // 新增：导航模式 (0/1/2)
+  uint8_t cmd;         // 新增：待执行指令 (0=无, 99=记录Home)
+};
+struct TelemetryPacket {
+  float lat; float lon; float heading;
+  int sats; float speed;
+};
+#pragma pack(pop)
+
+ControlPacket pkt;
+bool motorEnabled = false;
+bool ledOn = false;
+
+// 全局变量，用于保存最新收到的遥测数据，供 Web 读取
+TelemetryPacket latestTele = {0.0, 0.0, 0.0, 0, 0.0};
+
+// ===================== Web 仪表盘前端代码 =====================
+// 这是一个美化过的响应式网页，内置了 JS 定时拉取数据
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>无人船自动导航控制台</title>
+  <style>
+    body { font-family: 'Segoe UI', sans-serif; background-color: #121212; color: #fff; margin: 0; padding: 15px; }
+    .header { text-align: center; color: #4CAF50; padding-bottom: 10px; border-bottom: 2px solid #333; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 15px; margin-top: 15px; }
+    .card { background: #1e1e1e; padding: 20px; border-radius: 12px; box-shadow: 0 4px 8px rgba(0,0,0,0.5); }
+    h3 { margin-top: 0; color: #00bcd4; }
+    .row { display: flex; justify-content: space-between; margin-bottom: 10px; font-size: 1.1em; border-bottom: 1px dashed #333; padding-bottom: 5px; }
+    .val { font-weight: bold; color: #ffeb3b; }
+    .status-ok { color: #4CAF50; font-weight: bold; }
+    .status-err { color: #f44336; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h2>🚤 毕业设计 - 无人船监控中心</h2>
+  </div>
+  
+  <div class="grid">
+    <div class="card">
+      <h3>🕹️ 动力与控制</h3>
+      <div class="row"><span>电机状态:</span> <span id="en" class="val">锁定</span></div>
+      <div class="row"><span>灯光状态:</span> <span id="led" class="val">关闭</span></div>
+      <div class="row"><span>当前油门 (Thr):</span> <span id="thr" class="val">0 %</span></div>
+      <div class="row"><span>当前转向 (St):</span> <span id="st" class="val">0 %</span></div>
+      <div class="row"><span>导航模式:</span> <span id="navMode" class="val">手动</span></div>
+    </div>
+
+    <div class="card">
+      <h3>🧭 导航传感器</h3>
+      <div class="row"><span>搜星数量:</span> <span id="sats" class="val">0</span></div>
+      <div class="row"><span>罗盘航向:</span> <span id="heading" class="val">0.0 °</span></div>
+      <div class="row"><span>航行速度:</span> <span id="speed" class="val">0.0 km/h</span></div>
+      <div class="row"><span>纬度 (Lat):</span> <span id="lat" class="val">0.000000</span></div>
+      <div class="row"><span>经度 (Lon):</span> <span id="lon" class="val">0.000000</span></div>
+    </div>
+  </div>
+
+  <script>
+    // 每 500ms 向 ESP32 请求一次最新数据
+    setInterval(function() {
+      fetch('/data').then(response => response.json()).then(data => {
+        document.getElementById('sats').innerText = data.sats;
+        document.getElementById('sats').className = data.sats > 0 ? "status-ok" : "status-err";
+        
+        document.getElementById('lat').innerText = data.lat.toFixed(6);
+        document.getElementById('lon').innerText = data.lon.toFixed(6);
+        document.getElementById('heading').innerText = data.heading.toFixed(2) + " °";
+        document.getElementById('speed').innerText = data.speed.toFixed(1) + " km/h";
+        
+        let motorState = data.en ? "解锁 (运行中)" : "锁定 (停止)";
+        document.getElementById('en').innerText = motorState;
+        document.getElementById('en').className = data.en ? "status-ok" : "status-err";
+        
+        document.getElementById('led').innerText = data.led ? "开启" : "关闭";
+        document.getElementById('thr').innerText = data.thr + " %";
+        document.getElementById('st').innerText = data.st + " %";
+        
+        // 显示导航模式
+        let navModeText = ["手动", "自动巡航", "一键返航"][data.nav_mode] || "手动";
+        document.getElementById('navMode').innerText = navModeText;
+      });
+    }, 500);
+  </script>
+</body>
+</html>
+)rawliteral";
+
+// ===================== 核心函数 =====================
+int16_t calibrateJoystick(uint16_t raw, uint16_t center) {
+  int deadband = 150; 
+  if (raw > center - deadband && raw < center + deadband) return 0;
+  if (raw >= center + deadband) return map(raw, center + deadband, 4095, 0, 100);
+  else return map(raw, 0, center - deadband, -100, 0);
+}
+
+void onSent(const uint8_t *mac_addr, esp_now_send_status_t status) {}
+
+void onRecv(const esp_now_recv_info* info, const uint8_t* data, int len) {
+  if (len == sizeof(TelemetryPacket)) {
+    memcpy(&latestTele, data, sizeof(TelemetryPacket));
+  }
+}
+
+void setupNetwork() {
+  // ★ 重点：设置为 AP (热点) + STA (用于 ESP-NOW) 共存模式
+  WiFi.mode(WIFI_AP_STA);
+  
+  // 1. 设置 WiFi 热点
+  WiFi.softAP("Boat_Dashboard", "12345678"); // WiFi 账号和密码
+  Serial.print("[NET] AP IP address: ");
+  Serial.println(WiFi.softAPIP()); // 通常是 192.168.4.1
+
+  // 2. 初始化 ESP-NOW
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) { while (true) delay(1000); }
+  
+  esp_now_register_send_cb((esp_now_send_cb_t)onSent);
+  esp_now_register_recv_cb(onRecv);
+
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, BOAT_MAC, 6);
+  peerInfo.channel = ESPNOW_CHANNEL;
+  peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
+
+  // 3. 配置 Web 服务器路由
+  server.on("/", HTTP_GET, []() {
+    server.send(200, "text/html", index_html);
+  });
+
+  server.on("/data", HTTP_GET, []() {
+    // 将最新数据打包为 JSON 格式返回给网页
+    char json[300]; // 扩容以容纳新增的导航模式字段
+    snprintf(json, sizeof(json), 
+      "{\"sats\":%d,\"lat\":%.6f,\"lon\":%.6f,\"heading\":%.2f,\"speed\":%.1f,\"en\":%d,\"led\":%d,\"thr\":%d,\"st\":%d,\"nav_mode\":%d}",
+      latestTele.sats, latestTele.lat, latestTele.lon, latestTele.heading, latestTele.speed, 
+      pkt.en, pkt.led, pkt.thr, pkt.st, currentNavMode);
+    server.send(200, "application/json", json);
+  });
+
+  server.begin();
+  Serial.println("[NET] HTTP server started");
+}
+
+void sendPacket(uint16_t rx, uint16_t ry) {
+  pkt.seq++;
+  pkt.en   = motorEnabled ? 1 : 0;
+  pkt.led  = ledOn ? 1 : 0;
+  pkt.rawX = rx; pkt.rawY = ry;
+  pkt.nav_mode = currentNavMode; // 填充导航模式
+  pkt.cmd = pendingCmd;          // 填充待执行指令
+  pendingCmd = 0;                // 发送后清空指令
+  
+  int16_t calculated_st = calibrateJoystick(rx, CENTER_X);
+  int16_t calculated_thr = calibrateJoystick(ry, CENTER_Y);
+  
+  pkt.st  = INVERT_X ? -calculated_st : calculated_st;
+  pkt.thr = INVERT_Y ? -calculated_thr : calculated_thr;
+
+  esp_now_send(BOAT_MAC, (uint8_t *)&pkt, sizeof(pkt));
+}
+
+// 按键防抖检测函数 (简化版)
+bool checkButtonPress(int pin) {
+  static uint32_t lastPressTime = 0;
+  if (digitalRead(pin) == LOW && (millis() - lastPressTime) > 200) {
+    lastPressTime = millis();
+    return true;
+  }
+  return false;
+}
+
+void setup() {
+  Serial.begin(115200);
+  
+  // 初始化基础引脚
+  pinMode(PIN_BTN_LED, INPUT_PULLUP);
+  pinMode(PIN_JOY_X, INPUT);
+  pinMode(PIN_JOY_Y, INPUT);
+  pinMode(PIN_JOY_SW, INPUT_PULLUP);
+  
+  // 初始化新增导航按键
+  pinMode(BTN_MODE_MANUAL, INPUT_PULLUP);
+  pinMode(BTN_MODE_AUTO, INPUT_PULLUP);
+  pinMode(BTN_MODE_RTH, INPUT_PULLUP);
+  pinMode(BTN_SAVE_HOME, INPUT_PULLUP);
+  
+  setupNetwork(); // 初始化网络
+  
+  // 初始化变量
+  motorEnabled = false; 
+  ledOn = false; 
+  pkt = {};
+  currentNavMode = 0;
+  pendingCmd = 0;
+  
+  Serial.println("[INIT] 系统初始化完成");
+}
+
+void loop() {
+  // ★ 重点：处理 Web 请求
+  server.handleClient();
+
+  // ================= 实体按键检测逻辑 =================
+  if (checkButtonPress(BTN_MODE_MANUAL)) { 
+    currentNavMode = 0; 
+    Serial.println("实体键: 切换手动"); 
+  }
+  if (checkButtonPress(BTN_MODE_AUTO)) { 
+    currentNavMode = 1; 
+    Serial.println("实体键: 自动巡航"); 
+  }
+  if (checkButtonPress(BTN_MODE_RTH)) { 
+    currentNavMode = 2; 
+    Serial.println("实体键: 一键返航"); 
+  }
+  if (checkButtonPress(BTN_SAVE_HOME)) { 
+    pendingCmd = 99;    
+    Serial.println("实体键: 记录Home"); 
+  }
+  // =======================================================
+
+  static uint32_t lastSendMs = 0;
+  static uint32_t lastLedMs = 0;
+  static uint32_t lastEnMs  = 0;
+  uint32_t now = millis();
+
+  // 灯光按键检测
+  bool nowLedBtn = digitalRead(PIN_BTN_LED);
+  static bool lastLedBtn = true;
+  if (lastLedBtn && !nowLedBtn && (now - lastLedMs > 200)) {
+    ledOn = !ledOn; 
+    lastLedMs = now; 
+    sendPacket(CENTER_X, CENTER_Y);
+  }
+  lastLedBtn = nowLedBtn;
+
+  // 电机使能按键检测
+  bool nowJoyBtn = digitalRead(PIN_JOY_SW);
+  static bool lastJoyBtn = true;
+  if (lastJoyBtn && !nowJoyBtn && (now - lastEnMs > 200)) {
+    motorEnabled = !motorEnabled; 
+    lastEnMs = now; 
+    sendPacket(CENTER_X, CENTER_Y);
+  }
+  lastJoyBtn = nowJoyBtn;
+
+  // 定时发送摇杆和模式数据 (20Hz)
+  if (now - lastSendMs > 50) {
+    uint16_t rx = analogRead(PIN_JOY_X);
+    uint16_t ry = analogRead(PIN_JOY_Y);
+    sendPacket(rx, ry);
+    lastSendMs = now;
+  }
+}

@@ -1,0 +1,22 @@
+ESP32-DevKitC（船体）
+├─ 双电机 ESC（PWM ×2）
+├─ GPS NEO-M8N（UART）
+├─ 罗盘 HMC5883（I2C）
+├─ 急停 / 使能（GPIO）
+├─ 状态指示 LED（GPIO）
+└─ Wi-Fi + 外接天线
+
+电池
+ └─ DC-DC 5V ──┬─ ESP32 5V/VIN
+               ├─ GPS VCC
+               └─ (其他 5V 设备)
+
+ESP32
+ ├─ GPIO25 ──> ESC_L PWM
+ ├─ GPIO26 ──> ESC_R PWM
+ ├─ GPIO16 <── GPS TX
+ ├─ GPIO17 ──> GPS RX (可选)
+ ├─ GPIO21 <──> HMC5883 SDA
+ ├─ GPIO22 <──> HMC5883 SCL
+ ├─ GPIO34 <── 急停按钮 ── GND
+ └─ GPIO13 ──> 状态 LED

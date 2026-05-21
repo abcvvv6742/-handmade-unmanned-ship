@@ -1,0 +1,647 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h> 
+
+static const int PIN_BTN_LED = 23;
+static const int PIN_JOY_X   = 32;
+static const int PIN_JOY_Y   = 34;
+static const int PIN_JOY_SW  = 25;
+
+static const bool INVERT_X = false; 
+static const bool INVERT_Y = true;  
+static const uint16_t CENTER_X = 2048; 
+static const uint16_t CENTER_Y = 2048; 
+
+static const uint8_t ESPNOW_CHANNEL = 1;
+static uint8_t BOAT_MAC[6] = {0x44, 0x1D, 0x64, 0xD3, 0xF2, 0x58}; 
+
+WebServer server(80);
+WebSocketsServer webSocket = WebSocketsServer(81); 
+
+#pragma pack(push, 1)
+struct ControlPacket {
+  uint32_t seq; uint8_t en; uint8_t led;
+  int16_t thr; int16_t st; uint16_t rawX; uint16_t rawY;
+  uint8_t nav_mode; 
+  uint8_t cmd;      
+  uint8_t wp_count; 
+  float wps_lat[5]; 
+  float wps_lon[5]; 
+};
+
+// 【修改点：同步船端的结构体扩展】
+struct TelemetryPacket {
+  float lat; float lon; float heading;
+  int sats; float speed;
+  float battery_v;  
+  uint32_t gps_chars; 
+  char raw_nmea[82];  
+};
+#pragma pack(pop)
+
+ControlPacket pkt;
+TelemetryPacket latestTele = {0.0, 0.0, 0.0, 0, 0.0, 0.0, 0, ""};
+bool motorEnabled = false;
+bool ledOn = false;
+uint8_t currentNavMode = 0; 
+int lastRssi = -100; 
+
+bool useVirtualJoy = false;
+uint16_t virtualX = CENTER_X;
+uint16_t virtualY = CENTER_Y;
+uint32_t lastVirtualJoyMs = 0;
+
+void sendPacket(uint16_t rx, uint16_t ry); 
+
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+  if (type == WStype_TEXT) {
+    String msg = (char*)payload;
+    
+    if (msg.startsWith("J,")) {
+      int comma1 = msg.indexOf(',');
+      int comma2 = msg.indexOf(',', comma1 + 1);
+      virtualX = msg.substring(comma1 + 1, comma2).toInt();
+      virtualY = msg.substring(comma2 + 1).toInt();
+      lastVirtualJoyMs = millis();
+      useVirtualJoy = true;
+    } 
+    else if (msg.startsWith("M,")) {
+      motorEnabled = (msg.substring(2).toInt() == 1);
+      sendPacket(CENTER_X, CENTER_Y); 
+    } 
+    else if (msg.startsWith("N,")) {
+      currentNavMode = msg.substring(2).toInt();
+      pkt.cmd = 0;
+    } 
+    else if (msg.startsWith("C,")) {
+      pkt.cmd = msg.substring(2).toInt();
+    } 
+    else if (msg.startsWith("W,")) {
+      int start = 2;
+      int end = msg.indexOf(',', start);
+      pkt.wp_count = msg.substring(start, end).toInt();
+      if(pkt.wp_count > 5) pkt.wp_count = 5;
+
+      for(int i = 0; i < pkt.wp_count; i++) {
+        start = end + 1; end = msg.indexOf(',', start);
+        pkt.wps_lat[i] = msg.substring(start, end).toFloat();
+        start = end + 1; end = msg.indexOf(',', start);
+        if(end == -1) end = msg.length(); 
+        pkt.wps_lon[i] = msg.substring(start, end).toFloat();
+      }
+      pkt.cmd = 10; 
+      currentNavMode = 1; 
+    }
+  }
+}
+
+// ===================== Web 前端 =====================
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>无人船 GCS 专业版</title>
+  <style>
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #121212; color: #fff; margin: 0; display: flex; height: 100vh; overflow: hidden; }
+    .map-panel { flex: 1; padding: 15px; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #1a1a1a; }
+    canvas { background-color: #050505; border: 2px solid #333; border-radius: 10px; max-height: 85vh; aspect-ratio: 1; width: 100%; max-width: 500px; touch-action: none; box-shadow: 0 4px 15px rgba(0,0,0,0.5); }
+    .control-panel { width: 340px; padding: 15px; overflow-y: auto; background: #222; border-left: 1px solid #333; display: flex; flex-direction: column; gap: 12px; }
+    .card { background: #2a2a2a; padding: 12px; border-radius: 8px; border: 1px solid #333; }
+    h4 { margin: 0 0 10px 0; color: #00bcd4; font-size: 1.05em; border-bottom: 1px solid #444; padding-bottom: 5px; }
+    .data-row { display: flex; justify-content: space-between; font-size: 0.9em; margin-bottom: 6px; color: #bbb; align-items: center;}
+    .val { color: #ffeb3b; font-weight: bold; }
+    .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    button { padding: 10px; border: none; border-radius: 6px; font-weight: bold; color: white; cursor: pointer; font-size: 0.9em; transition: 0.2s; }
+    button:active { transform: scale(0.96); }
+    .btn-blue { background-color: #2196F3; } .btn-green { background-color: #4CAF50; } 
+    .btn-red { background-color: #f44336; } .btn-gray { background-color: #607d8b; }
+    .full-width { grid-column: span 2; }
+    .disabled { display: none; }
+    .warning { color: #f44336 !important; animation: blink 1s infinite; }
+    
+    .modal { display: none; position: fixed; z-index: 1000; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(0,0,0,0.7); justify-content: center; align-items: center; }
+    .modal-content { background-color: #2a2a2a; padding: 20px; border-radius: 10px; width: 80%; max-width: 400px; border: 1px solid #444; }
+    .close-btn { color: #aaa; float: right; font-size: 28px; font-weight: bold; cursor: pointer; }
+    .close-btn:hover { color: #fff; }
+    .rssi-info p { margin: 5px 0; font-size: 0.9em; }
+
+    #joyContainer { width: 200px; height: 200px; background: rgba(255,255,255,0.1); border-radius: 50%; position: relative; margin: 10px auto; touch-action: none; border: 2px solid #555;}
+    #joyStick { width: 60px; height: 60px; background: rgba(0, 188, 212, 0.8); border-radius: 50%; position: absolute; top: 70px; left: 70px; pointer-events: none; box-shadow: 0 0 10px rgba(0, 188, 212, 0.5);}
+
+    @keyframes blink { 50% { opacity: 0.3; } }
+    @media screen and (orientation: portrait) {
+      body { flex-direction: column; display: block; }
+      body::before { content: "📱 请横屏使用以获得完整体验"; display: flex; height: 100vh; justify-content: center; align-items: center; font-size: 1.2em; color: #ff9800; background: #121212; z-index: 9999; position: fixed; width: 100%; }
+      .map-panel, .control-panel { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div id="rssiModal" class="modal">
+    <div class="modal-content">
+      <span class="close-btn" onclick="document.getElementById('rssiModal').style.display='none'">&times;</span>
+      <h3 style="margin-top:0; color:#00bcd4;">📶 信号强度 (RSSI) 说明</h3>
+      <div class="rssi-info">
+        <p><span style="color:#4CAF50;">🟢 -30 到 -60 dB</span> : 极好。通信稳定无延迟。</p>
+        <p><span style="color:#ffeb3b;">🟡 -60 到 -75 dB</span> : 良好。正常控制距离。</p>
+        <p><span style="color:#ff9800;">🟠 -75 到 -85 dB</span> : 偏弱。可能出现偶尔丢包。</p>
+        <p><span style="color:#f44336;">🔴 -85 到 -95 dB</span> : 极弱！接近断连临界点，建议返航！</p>
+      </div>
+    </div>
+  </div>
+
+  <div id="gpsModal" class="modal">
+    <div class="modal-content" style="max-width: 500px;">
+      <span class="close-btn" onclick="document.getElementById('gpsModal').style.display='none'">&times;</span>
+      <h3 style="margin-top:0; color:#00bcd4;">🛰️ GPS 状态与底层调试</h3>
+      <div class="rssi-info">
+        <p><strong>硬件通信诊断: </strong> <span id="gpsHwStatus" style="font-weight:bold;">检测中...</span></p>
+        <p><strong>累计处理串口字符: </strong> <span id="gpsChars" style="color:#ffeb3b;">0</span> 字节</p>
+        <p style="margin-top: 15px; color:#aaa;"><strong>实时 NMEA 报文终端 (最近10条):</strong></p>
+        <textarea id="gpsTerminal" readonly style="width: 100%; height: 160px; background: #0a0a0a; color: #00ff00; border: 1px solid #555; border-radius: 4px; font-family: 'Courier New', monospace; padding: 8px; font-size: 0.8em; resize: none; box-sizing: border-box;"></textarea>
+      </div>
+    </div>
+  </div>
+
+  <div class="map-panel">
+    <canvas id="mapCanvas" width="500" height="500"></canvas>
+    <div style="margin-top: 10px; color: #aaa; font-size: 0.85em; display:flex; gap: 20px;">
+      <span>📡 Web链路: <span id="wsStatus" style="color: #f44336; font-weight:bold;">连接中...</span></span>
+      <span>📌 原点: <span id="originStatus">未设置</span></span>
+      <span>🚀 模式: <span id="modeStatus" style="color: #ff9800; font-weight: bold;">手动</span></span>
+    </div>
+  </div>
+
+  <div class="control-panel">
+    <div class="card">
+      <h4>⚡ 核心遥测数据</h4>
+      <div class="data-row">
+        <span>通讯信号: <span id="rssiIcon">❔</span></span> 
+        <span><span id="rssiVal" class="val">- dB</span><span style="cursor:pointer; background:#444; padding:2px 6px; border-radius:50%; margin-left:5px; font-size:0.8em;" onclick="document.getElementById('rssiModal').style.display='flex'">?</span></span>
+      </div>
+      <div class="data-row"><span>主电池电压:</span> <span id="bat" class="val">0.0 V</span></div>
+      
+      <div class="data-row">
+        <span>GPS 搜星:</span> 
+        <span><span id="sats" class="val">0 颗</span><span style="cursor:pointer; background:#444; padding:2px 6px; border-radius:50%; margin-left:5px; font-size:0.8em;" onclick="document.getElementById('gpsModal').style.display='flex'">?</span></span>
+      </div>
+      
+      <div class="data-row"><span>当前坐标:</span> <span id="coords" class="val">0.000000, 0.000000</span></div>
+      <div class="data-row"><span>罗盘航向:</span> <span id="heading" class="val">0°</span></div>
+      <div class="data-row"><span>航行速度:</span> <span id="speed" class="val">0.0 km/h</span></div>
+    </div>
+
+    <div class="card">
+      <h4>🎮 权限切换</h4>
+      <div class="btn-grid">
+        <button class="btn-gray full-width" id="btnManual" onclick="toggleMode('manual')">✅ 手动模式 (完全接管)</button>
+        <button class="btn-blue full-width" id="btnAuto" onclick="toggleMode('auto')" style="opacity: 0.5;">🔓 自动模式 (允许UI规划)</button>
+      </div>
+    </div>
+
+    <div id="manualControls" class="card">
+      <h4>🕹️ Web 虚拟摇杆 (全向微调版)</h4>
+      <p style="font-size: 0.8em; color: #888; text-align: center; margin-bottom: 0;">支持 360° 拖动，精准控制左右电差速。</p>
+      <div id="joyContainer">
+        <div id="joyStick"></div>
+      </div>
+      <button id="btnMotor" class="btn-red full-width" style="margin-top: 15px;" onclick="toggleMotor()">🔒 电机已锁定 (点击解锁)</button>
+    </div>
+
+    <div id="autoControls" class="card disabled">
+      <h4>🗺️ 航线规划中心</h4>
+      <div style="margin-bottom: 12px; display:flex; justify-content: space-between; font-size:0.9em;">
+        <label><input type="radio" name="wpMode" value="single" checked onchange="wpMode='single'; clearMap();"> 单航点直达</label>
+        <label><input type="radio" name="wpMode" value="multi" onchange="wpMode='multi'; clearMap();"> 多航点 (最多5个)</label>
+      </div>
+      <div class="btn-grid">
+        <button class="btn-gray full-width" onclick="setOrigin()">1. 设当前位置为地图原点</button>
+        <button class="btn-blue" onclick="action='draw'; polygon=[]; isClosed=false; wps=[]; draw();">2. 画安全水域</button>
+        <button class="btn-gray" onclick="clearMap()">清除屏幕</button>
+        <button class="btn-green full-width" onclick="sendMission()" style="font-size: 1.1em; padding: 12px;">🚀 发送航线并立即执行</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h4>🚨 紧急覆写</h4>
+      <button class="btn-red full-width" onclick="triggerRTH()">🏠 立即强制返航 (RTH)</button>
+    </div>
+  </div>
+
+  <script>
+    const cvs = document.getElementById('mapCanvas'); const ctx = cvs.getContext('2d');
+    let originLat = 0, originLon = 0; let currentLat = 0, currentLon = 0; let currentSats = 0;
+    let uiMode = 'manual'; let wpMode = 'single'; let action = 'idle'; 
+    let polygon = []; let isClosed = false; let wps = []; 
+    let trail = []; 
+    const CENTER = 250; const DEG_TO_M = 111320; 
+    let webMotorState = false; 
+
+    const ws = new WebSocket('ws://' + location.hostname + ':81/');
+    
+    ws.onopen = () => {
+      document.getElementById('wsStatus').innerText = '已连接';
+      document.getElementById('wsStatus').style.color = '#4CAF50';
+    };
+    
+    ws.onclose = () => {
+      document.getElementById('wsStatus').innerText = '已断开';
+      document.getElementById('wsStatus').style.color = '#f44336';
+      alert("⚠️ 网页与遥控器连接已断开，请刷新页面！");
+    };
+
+    ws.onmessage = (event) => {
+      let data = JSON.parse(event.data);
+      currentLat = data.lat; currentLon = data.lon; currentSats = data.sats;
+
+      // 【新增：处理 GPS 诊断与终端数据更新】
+      document.getElementById('gpsChars').innerText = data.gps_chars;
+      let hwStatus = document.getElementById('gpsHwStatus');
+      
+      // 智能分析 GPS 硬件状态
+      if (data.gps_chars === 0) {
+        hwStatus.innerText = "🔴 单片机未收到任何数据 (检查船端 TX/RX 连线是否插反，或波特率是否设错为9600)";
+        hwStatus.style.color = "#f44336";
+      } else if (data.sats === 0) {
+        hwStatus.innerText = "🟡 串口通信正常，正在努力搜星... (请确保船在室外无遮挡处)";
+        hwStatus.style.color = "#ffeb3b";
+      } else {
+        hwStatus.innerText = "🟢 搜星成功，定位有效！";
+        hwStatus.style.color = "#4CAF50";
+      }
+
+      // 实时追加 NMEA 到黑色终端 textarea
+      if (data.nmea && data.nmea.length > 0) {
+        let term = document.getElementById('gpsTerminal');
+        // 如果和上一条不一样才打印，防止屏幕刷得太快
+        if (!term.value.endsWith(data.nmea + '\n')) {
+          term.value += data.nmea + '\n';
+          let lines = term.value.split('\n');
+          if(lines.length > 11) term.value = lines.slice(lines.length - 11).join('\n'); // 保持最后10行
+          term.scrollTop = term.scrollHeight; // 自动滚到最底端
+        }
+      }
+
+      if (originLat !== 0 && currentLat !== 0) {
+        let px = CENTER + (currentLon - originLon) * (DEG_TO_M * Math.cos(originLat * Math.PI / 180));
+        let py = CENTER - (currentLat - originLat) * DEG_TO_M;
+        
+        if (trail.length === 0 || Math.hypot(trail[trail.length-1].x - px, trail[trail.length-1].y - py) > 2) {
+            trail.push({x: px, y: py});
+            if(trail.length > 800) trail.shift(); 
+        }
+      }
+
+      document.getElementById('sats').innerText = data.sats + " 颗";
+      document.getElementById('sats').style.color = data.sats >= 4 ? "#4CAF50" : "#f44336";
+      document.getElementById('coords').innerText = data.lat.toFixed(6) + ", " + data.lon.toFixed(6);
+      document.getElementById('heading').innerText = data.heading.toFixed(1) + "°";
+      document.getElementById('speed').innerText = data.speed.toFixed(1) + " km/h";
+      
+      let bat = document.getElementById('bat');
+      bat.innerText = data.battery_v.toFixed(2) + " V";
+      if(data.battery_v > 1.0 && data.battery_v <= 7.0) { 
+        bat.className = "val warning"; bat.innerText += " (电量告急)";
+      } else { bat.className = "val"; }
+
+      let rssi = data.rssi;
+      let rVal = document.getElementById('rssiVal');
+      let rIcon = document.getElementById('rssiIcon');
+      rVal.innerText = rssi + " dB";
+      if (rssi >= -60 && rssi < 0) { rVal.style.color = '#4CAF50'; rIcon.innerText = '🟢'; }
+      else if (rssi >= -75) { rVal.style.color = '#ffeb3b'; rIcon.innerText = '🟡'; }
+      else if (rssi >= -85) { rVal.style.color = '#ff9800'; rIcon.innerText = '🟠'; }
+      else { rVal.style.color = '#f44336'; rIcon.innerText = '🔴'; }
+
+      let btnMotor = document.getElementById('btnMotor');
+      if (btnMotor) {
+        let isMotorOn = (data.motor_en === 1); 
+        webMotorState = isMotorOn; 
+        if(isMotorOn) {
+          btnMotor.className = "btn-green full-width"; btnMotor.innerText = "⚡ 电机已解锁 (运行中)";
+        } else {
+          btnMotor.className = "btn-red full-width"; btnMotor.innerText = "🔒 电机已锁定 (点击解锁)";
+        }
+      }
+      
+      if(uiMode === 'manual' || action === 'idle') draw();
+    };
+
+    function sendWS(msg) {
+      if(ws.readyState === WebSocket.OPEN) {
+        ws.send(msg);
+      }
+    }
+
+    function toggleMode(m) {
+      uiMode = m;
+      document.getElementById('modeStatus').innerText = m === 'manual' ? "手动" : "自动";
+      document.getElementById('modeStatus').style.color = m === 'manual' ? "#ff9800" : "#4CAF50";
+      document.getElementById('btnManual').style.opacity = m === 'manual' ? '1' : '0.5';
+      document.getElementById('btnAuto').style.opacity = m === 'auto' ? '1' : '0.5';
+      
+      if(m === 'auto') {
+        document.getElementById('autoControls').classList.remove('disabled');
+        document.getElementById('manualControls').classList.add('disabled');
+      } else {
+        document.getElementById('autoControls').classList.add('disabled');
+        document.getElementById('manualControls').classList.remove('disabled');
+      }
+      sendWS("N," + (m === 'auto' ? 1 : 0));
+    }
+
+    function clearMap() { 
+      polygon = []; isClosed = false; wps = []; action = 'idle'; 
+      trail = []; 
+      draw(); 
+    }
+    
+    function setOrigin() {
+      if(currentSats < 4) { alert("GPS 未达到 4 颗星，无法精准定位原点！"); return; }
+      originLat = currentLat; originLon = currentLon;
+      trail = []; 
+      document.getElementById('originStatus').innerText = "已就绪";
+      document.getElementById('originStatus').style.color = "#4CAF50";
+      alert("已将船只当前位置设定为雷达原点！");
+    }
+
+    function isInside(x, y, poly) {
+      let inside = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        let xi = poly[i].x, yi = poly[i].y, xj = poly[j].x, yj = poly[j].y;
+        if (((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
+      }
+      return inside;
+    }
+
+    cvs.addEventListener('pointerdown', (e) => {
+      if(uiMode === 'manual') return; 
+      let rect = cvs.getBoundingClientRect();
+      let scaleX = cvs.width / rect.width; let scaleY = cvs.height / rect.height;
+      let x = (e.clientX - rect.left) * scaleX; let y = (e.clientY - rect.top) * scaleY;
+
+      if (action === 'draw' && !isClosed) {
+        if (polygon.length > 2 && Math.hypot(x - polygon[0].x, y - polygon[0].y) < 25) { 
+          isClosed = true; action = 'waypoint'; draw(); return; 
+        }
+        polygon.push({x, y});
+      } 
+      else if (action === 'waypoint' && isClosed) {
+        if (!isInside(x, y, polygon)) { alert("🚨 碰撞拦截：该区域为非通航水域！"); return; }
+        if(wpMode === 'single') wps = [{x, y}];
+        else {
+          if(wps.length >= 5) { alert("最多支持 5 个航点！"); return; }
+          wps.push({x, y});
+        }
+      }
+      draw();
+    });
+
+    function draw() {
+      ctx.clearRect(0, 0, cvs.width, cvs.height);
+      
+      ctx.strokeStyle = '#1a1a1a'; ctx.lineWidth = 1;
+      for(let i=0; i<=500; i+=25) {
+        ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, 500); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(500, i); ctx.stroke();
+      }
+      ctx.strokeStyle = '#444'; ctx.beginPath(); ctx.moveTo(CENTER, 0); ctx.lineTo(CENTER, 500); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, CENTER); ctx.lineTo(500, CENTER); ctx.stroke();
+
+      if (polygon.length > 0) {
+        ctx.beginPath(); ctx.moveTo(polygon[0].x, polygon[0].y);
+        for (let i = 1; i < polygon.length; i++) ctx.lineTo(polygon[i].x, polygon[i].y);
+        if (isClosed) { ctx.closePath(); ctx.fillStyle = 'rgba(0, 188, 212, 0.15)'; ctx.fill(); }
+        ctx.strokeStyle = '#00bcd4'; ctx.lineWidth = 2; ctx.stroke();
+        if (!isClosed) { ctx.fillStyle = 'yellow'; ctx.beginPath(); ctx.arc(polygon[0].x, polygon[0].y, 6, 0, Math.PI*2); ctx.fill(); }
+      }
+
+      ctx.strokeStyle = '#4CAF50'; ctx.lineWidth = 2;
+      for(let i=0; i<wps.length; i++) {
+        ctx.fillStyle = '#4CAF50'; ctx.beginPath(); ctx.arc(wps[i].x, wps[i].y, 7, 0, Math.PI*2); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.font = "bold 12px Arial"; ctx.fillText(i+1, wps[i].x-4, wps[i].y-12);
+        if(i > 0) { ctx.beginPath(); ctx.moveTo(wps[i-1].x, wps[i-1].y); ctx.lineTo(wps[i].x, wps[i].y); ctx.stroke(); } 
+        else { ctx.setLineDash([5, 5]); ctx.beginPath(); ctx.moveTo(CENTER, CENTER); ctx.lineTo(wps[i].x, wps[i].y); ctx.stroke(); ctx.setLineDash([]); }
+      }
+
+      if (trail.length > 1) {
+        ctx.strokeStyle = 'rgba(255, 235, 59, 0.8)'; 
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(trail[0].x, trail[0].y);
+        for(let i = 1; i < trail.length; i++) {
+          ctx.lineTo(trail[i].x, trail[i].y);
+        }
+        ctx.stroke();
+      }
+      
+      let shipX = CENTER; let shipY = CENTER;
+      if (trail.length > 0) {
+        shipX = trail[trail.length - 1].x;
+        shipY = trail[trail.length - 1].y;
+      }
+      ctx.fillStyle = '#f44336'; ctx.beginPath(); ctx.arc(shipX, shipY, 6, 0, Math.PI*2); ctx.fill();
+    }
+
+    function sendMission() {
+      if(wps.length === 0) return alert("队列为空，请先在地图上放置航点！");
+      if(originLat === 0) return alert("请先获取原点坐标！");
+      
+      let msg = `W,${wps.length}`;
+      wps.forEach((p) => {
+        let targetLat = originLat + ((CENTER - p.y) / DEG_TO_M);
+        let targetLon = originLon + ((p.x - CENTER) / (DEG_TO_M * Math.cos(originLat * Math.PI / 180)));
+        msg += `,${targetLat.toFixed(6)},${targetLon.toFixed(6)}`;
+      });
+      sendWS(msg);
+      alert("✅ 航线已通过高速链路注入飞控！");
+    }
+
+    function triggerRTH() {
+      sendWS("C,99");
+      alert("🚨 已触发强制返航！船只将直线返回原点！");
+    }
+
+    const container = document.getElementById('joyContainer');
+    const stick = document.getElementById('joyStick');
+    let maxRadius = 100; let stickRadius = 30; let active = false;
+
+    function mapJoyVal(val, maxRange) {
+      let normalized = val / maxRange; 
+      let raw = (normalized * 2048) + 2048;
+      if(raw < 0) raw = 0; if(raw > 4095) raw = 4095;
+      return Math.round(raw);
+    }
+
+    function moveJoystick(x, y) {
+      let dx = x - maxRadius; let dy = y - maxRadius;
+      let dist = Math.hypot(dx, dy);
+      if (dist > maxRadius - stickRadius) {
+        let angle = Math.atan2(dy, dx);
+        dx = Math.cos(angle) * (maxRadius - stickRadius);
+        dy = Math.sin(angle) * (maxRadius - stickRadius);
+      }
+      stick.style.left = (dx + maxRadius - stickRadius) + 'px';
+      stick.style.top = (dy + maxRadius - stickRadius) + 'px';
+
+      let rawX = mapJoyVal(dx, maxRadius - stickRadius);
+      let rawY = mapJoyVal(-dy, maxRadius - stickRadius); 
+      sendWS(`J,${rawX},${rawY}`); 
+    }
+
+    function resetJoystick() {
+      stick.style.left = '70px'; stick.style.top = '70px';
+      sendWS(`J,2048,2048`);
+    }
+
+    container.addEventListener('pointerdown', e => { active = true; moveJoystick(e.offsetX, e.offsetY); });
+    document.addEventListener('pointermove', e => {
+      if(!active) return;
+      let rect = container.getBoundingClientRect();
+      moveJoystick(e.clientX - rect.left, e.clientY - rect.top);
+    });
+    document.addEventListener('pointerup', () => { if(active){ active = false; resetJoystick(); } });
+
+    function toggleMotor() {
+      webMotorState = !webMotorState; 
+      let btn = document.getElementById('btnMotor');
+      if(webMotorState) {
+        btn.className = "btn-green full-width"; btn.innerText = "⚡ 电机已解锁 (运行中)";
+      } else {
+        btn.className = "btn-red full-width"; btn.innerText = "🔒 电机已锁定 (点击解锁)";
+      }
+      sendWS(`M,${webMotorState ? 1 : 0}`);
+    }
+  </script>
+</body>
+</html>
+)rawliteral";
+
+// ===================== 核心硬件与控制逻辑 =====================
+
+int16_t calibrateJoystick(uint16_t raw, uint16_t center) {
+  int deadband = 150; 
+  int16_t val = 0;
+  if (raw > center - deadband && raw < center + deadband) val = 0;
+  else if (raw >= center + deadband) val = map(raw, center + deadband, 4095, 0, 100);
+  else val = map(raw, 0, center - deadband, -100, 0);
+
+  float f_val = val / 100.0; 
+  float expo_val = f_val * f_val * f_val * 100.0;
+  return (int16_t)expo_val;
+}
+
+void onSent(const uint8_t *mac_addr, esp_now_send_status_t status) {}
+
+void onRecv(const esp_now_recv_info* info, const uint8_t* data, int len) {
+  if (len == sizeof(TelemetryPacket)) {
+    memcpy(&latestTele, data, sizeof(TelemetryPacket));
+    lastRssi = info->rx_ctrl->rssi; 
+  }
+}
+
+void setupNetwork() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("Boat_Dashboard", "12345678"); 
+
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) { while (true) delay(1000); }
+ 
+  esp_now_register_send_cb((esp_now_send_cb_t)onSent);
+  esp_now_register_recv_cb(onRecv);
+
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, BOAT_MAC, 6);
+  peerInfo.channel = ESPNOW_CHANNEL;
+  peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
+
+  server.on("/", HTTP_GET, []() { server.send(200, "text/html", index_html); });
+  server.begin();
+
+  webSocket.begin();
+  webSocket.onEvent(webSocketEvent);
+}
+
+void sendPacket(uint16_t rx, uint16_t ry) {
+  pkt.seq++;
+  pkt.en   = motorEnabled ? 1 : 0;
+  pkt.led  = ledOn ? 1 : 0;
+  pkt.rawX = rx; pkt.rawY = ry;
+  
+  int16_t calculated_st = calibrateJoystick(rx, CENTER_X);
+  int16_t calculated_thr = calibrateJoystick(ry, CENTER_Y);
+  
+  pkt.st  = INVERT_X ? -calculated_st : calculated_st;
+  pkt.thr = INVERT_Y ? -calculated_thr : calculated_thr;
+  pkt.nav_mode = currentNavMode;
+
+  esp_now_send(BOAT_MAC, (uint8_t *)&pkt, sizeof(pkt));
+  
+  if (pkt.cmd == 10 || pkt.cmd == 99) pkt.cmd = 0;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_BTN_LED, INPUT_PULLUP);
+  pinMode(PIN_JOY_SW,  INPUT_PULLUP);
+  
+  setupNetwork();
+  motorEnabled = false; ledOn = false; pkt = {};
+}
+
+void loop() {
+  server.handleClient(); 
+  webSocket.loop(); 
+
+  static uint32_t lastSendMs = 0;
+  static uint32_t lastWsPushMs = 0;
+  static uint32_t lastLedMs = 0;
+  static uint32_t lastEnMs  = 0;
+  uint32_t now = millis();
+
+  bool nowLedBtn = digitalRead(PIN_BTN_LED);
+  static bool lastLedBtn = true;
+  if (lastLedBtn && !nowLedBtn && (now - lastLedMs > 200)) {
+    ledOn = !ledOn; lastLedMs = now;
+    sendPacket(CENTER_X, CENTER_Y);
+  }
+  lastLedBtn = nowLedBtn;
+
+  bool nowJoyBtn = digitalRead(PIN_JOY_SW);
+  static bool lastJoyBtn = true;
+  if (lastJoyBtn && !nowJoyBtn && (now - lastEnMs > 200)) {
+    motorEnabled = !motorEnabled; lastEnMs = now;
+    sendPacket(CENTER_X, CENTER_Y);
+  }
+  lastJoyBtn = nowJoyBtn;
+
+  if (now - lastSendMs > 50) {
+    uint16_t rx = CENTER_X;
+    uint16_t ry = CENTER_Y;
+
+    if (useVirtualJoy && (now - lastVirtualJoyMs < 800)) {
+      rx = virtualX; ry = virtualY;
+    } else {
+      useVirtualJoy = false;
+      rx = analogRead(PIN_JOY_X); ry = analogRead(PIN_JOY_Y);
+    }
+
+    sendPacket(rx, ry);
+    lastSendMs = now;
+  }
+
+  if (now - lastWsPushMs > 500) {
+    lastWsPushMs = now;
+    // 【修改点：增大了 JSON 的缓存空间以容纳长的 NMEA 字符串，并将 gps_chars 和 nmea 塞进 JSON 中推送给网页】
+    char json[512]; 
+    snprintf(json, sizeof(json), "{\"sats\":%d,\"lat\":%.6f,\"lon\":%.6f,\"heading\":%.2f,\"speed\":%.1f,\"battery_v\":%.2f,\"rssi\":%d,\"motor_en\":%d,\"gps_chars\":%u,\"nmea\":\"%s\"}",
+      latestTele.sats, latestTele.lat, latestTele.lon, latestTele.heading, latestTele.speed, latestTele.battery_v, lastRssi, motorEnabled ? 1 : 0, latestTele.gps_chars, latestTele.raw_nmea);
+    webSocket.broadcastTXT(json); 
+  }
+}
